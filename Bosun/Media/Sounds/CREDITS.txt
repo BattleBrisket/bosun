@@ -1,0 +1,11 @@
+Alert sounds bundled with Bosun. All are public domain (CC0 1.0,
+http://creativecommons.org/publicdomain/zero/1.0/); credit is appreciated
+but not required. Each was trimmed, faded, converted to mono Ogg Vorbis and
+peak-normalized to about -3 dBFS.
+
+chime.ogg  "jingles_STEEL09.ogg", Kenney "Music Jingles" (Kenney Vleugels)
+           https://kenney.nl/assets/music-jingles
+bell.ogg   "bell_ding1.wav", "Bell dings/chimes" by PWL
+           https://opengameart.org/content/bell-dingschimes
+ping.ogg   "glass_001.ogg", Kenney "Interface Sounds"
+           https://kenney.nl/assets/interface-sounds

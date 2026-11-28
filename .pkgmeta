@@ -1,0 +1,16 @@
+# How CurseForge packages Bosun from this repository, for each version tag.
+package-as: Bosun
+
+# The addon is the Bosun folder, not the whole repository.
+move-folders:
+  Bosun/Bosun: Bosun
+
+ignore:
+  - README.md
+
+# The libraries are part of Bosun, so there is no version without them.
+enable-nolib-creation: no
+
+manual-changelog:
+  filename: CHANGELOG.md
+  markup-type: markdown

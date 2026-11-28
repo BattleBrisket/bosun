@@ -1,0 +1,44 @@
+## Interface: 120105
+## Title: Bosun
+## Notes: Secure, click-only group callouts
+## Author: BattleBrisket
+## Version: 0.1.0
+## X-Curse-Project-ID: 1836734
+## SavedVariables: BosunDB, BosunIconCache
+
+Libs/LibStub/LibStub.lua
+Libs/LibSerialize/LibSerialize.lua
+Libs/LibDeflate/LibDeflate.lua
+Libs/ChatThrottleLib/ChatThrottleLib.lua
+Init.lua
+Core/Schema.lua
+Core/Normalize.lua
+Core/Markers.lua
+Core/TextNav.lua
+Core/MessageStore.lua
+Core/Layouts.lua
+Core/Filters.lua
+Core/Channel.lua
+Core/Alerts.lua
+Core/UsageState.lua
+Core/ImportExport.lua
+Data/InstanceCatalog.lua
+Data/JournalCatalog.lua
+Data/BossRooms.lua
+Seed.lua
+Send/Feasibility.lua
+Runtime/Window.lua
+Runtime/BossContext.lua
+Runtime/Debug.lua
+Runtime/Slash.lua
+Runtime/Advertise.lua
+Runtime/Alerts.lua
+Runtime/ActionBar.lua
+Runtime/GroupInfo.lua
+Runtime/Share.lua
+Runtime/ChatProbe.lua
+Runtime/BossProbe.lua
+Runtime/RunProbe.lua
+UI/Editor.lua
+UI/IconPicker.lua
+UI/TestMode.lua
