@@ -2,18 +2,11 @@ name: Bug report
 description: Something in Bosun doesn't work as it should
 labels: [bug]
 body:
-  - type: dropdown
-    id: game
+  - type: textarea
+    id: report
     attributes:
-      label: Game
-      options: [Retail, WoW Forever]
-    validations:
-      required: true
-  - type: input
-    id: version
-    attributes:
-      label: Bosun version
-      description: Shown in the game's AddOns list.
+      label: Report from the game
+      description: Type /bosun report where the problem happens, press Ctrl+C, and paste it here. It holds no character names, callouts or messages. If that doesn't work, tell us your Bosun version and whether you play Retail or WoW Forever.
     validations:
       required: true
   - type: textarea

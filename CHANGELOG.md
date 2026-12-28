@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0 (2026-12-28)
+
+### New
+- **Bug reports**: `/bosun report` opens a window with what we need to look into a problem, ready to copy: versions, where you are, why the panel is hidden, and which other addons are running. It leaves out character names, layout names, and your callouts and messages.
+
 ## 0.2.0 (2026-12-28)
 
 ### New

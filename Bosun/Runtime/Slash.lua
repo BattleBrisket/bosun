@@ -18,6 +18,7 @@ addon.SlashCommands = {
     { "reset", "Move the callout window back to the centre" },
     { "resetusage", "Clear the marks on used callouts" },
     { "where", "Show the detected zone, group and content" },
+    { "report", "Open a bug report to copy, without names or messages" },
 }
 
 -- Retail only: Forever has no teammates' specs or talents to summarize.
@@ -84,6 +85,7 @@ SlashCmdList.BOSUN = function(input)
     command = command:lower()
     if command == "" then command = "edit" end
     if command == "cmd" then addon.PrintSlashCommands(); return end
+    if command == "report" then addon.ShowLog(addon.BugReport(), "Bosun bug report"); return end
     -- A developer test panel whose buttons send test text to group chat.
     if command == "feasibility" then
         if addon.debug then addon.ShowFeasibility() else addon.Print("feasibility is a developer test: /bosun debug on first") end

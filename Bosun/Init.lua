@@ -3,7 +3,7 @@ local addonName, addon = ...
 addon.IsForever = WOW_PROJECT_CAMELOT ~= nil and WOW_PROJECT_ID == WOW_PROJECT_CAMELOT
 
 addon.name = addonName
-addon.version = "0.2.0"
+addon.version = "0.3.0"
 addon.Core = addon.Core or {}
 
 local sequence = 0

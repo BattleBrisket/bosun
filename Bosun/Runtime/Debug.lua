@@ -116,3 +116,79 @@ do
     -- Registering an event this client does not have would error.
     for _, event in ipairs({ "PING_SYSTEM_ERROR", "CHAT_MSG_PING" }) do addon.RegisterEventSafe(probe, event) end
 end
+
+-- /bosun report: what a bug report needs, to paste into a public issue. It
+-- never holds names (character, realm, guild, layout, group) or anything the
+-- player wrote; tools/loadcheck.lua checks that.
+function addon.BugReport()
+    local lines = {}
+    local function show(value)
+        if addon.IsSecret(value) then return "secret" end
+        if value == nil then return "none" end
+        if type(value) == "boolean" then return value and "yes" or "no" end
+        if type(value) == "number" and value % 1 ~= 0 then return ("%.2f"):format(value) end
+        return tostring(value)
+    end
+    -- One part that fails says so; the others still help.
+    local function add(title, read)
+        -- Values may be nil, so the count has to come from select.
+        local function pack(...) return select("#", ...), { ... } end
+        local count, values = pack(pcall(read))
+        local parts = {}
+        if values[1] then
+            for index = 2, count, 2 do parts[#parts + 1] = values[index] .. " " .. show(values[index + 1]) end
+        else
+            parts[1] = "unknown (" .. show(values[2]) .. ")"
+        end
+        lines[#lines + 1] = title .. ": " .. table.concat(parts, ", ")
+    end
+    local window = addon.window
+    local context = {}
+    pcall(function() context = addon.PlayerContext() end)
+
+    add("Version", function()
+        local game, build, _, interface = GetBuildInfo()
+        return "Bosun", addon.version, addon.IsForever and "WoW Forever" or "Retail", game .. "." .. build,
+            "interface", interface, "language", GetLocale()
+    end)
+    add("Me", function() return "class", context.classID, "spec", context.specID, "role", context.role end)
+    add("Where", function()
+        local name, kind, difficultyID, difficulty, _, _, _, instanceID = GetInstanceInfo()
+        return "instance", name, "ID", instanceID, "type", kind, "difficulty", difficulty, "difficulty ID", difficultyID,
+            "matched as", context.instanceID or false, "content", context.contentType or false
+    end)
+    add("Now", function()
+        return "in combat", InCombatLockdown() and true or false, "in a Mythic+ key", context.mythicPlus or false,
+            "in a raid boss fight", context.raidBoss or false
+    end)
+    add("Group", function()
+        local group = addon.SendContext()
+        return "members", GetNumGroupMembers and GetNumGroupMembers() or false, "raid", group.raid or false,
+            "instance group", group.instanceGroup or false, "sends to", Core.Channel.decide(group) or "nothing"
+    end)
+    add("Callouts", function()
+        local total, on = 0, 0
+        for _, message in ipairs(window.store:list()) do
+            if message.kind ~= "separator" then
+                total = total + 1
+                if message.enabled ~= false then on = on + 1 end
+            end
+        end
+        return "saved", total, "enabled", on, "listed now", #window.messages
+    end)
+    add("Panel", function()
+        return "shown", window:IsShown() and true or false, "reason to hide", window.hiddenReason, "locked", window.locked or false,
+            "scale", window:GetScale(), "UI scale", UIParent:GetScale(), "repeat limits", show(window.cooldownSeconds) .. " and " .. show(window.intervalSeconds) .. " seconds"
+    end)
+    add("Alerts", function() return "on", addon.Alerts.Settings().enabled or false end)
+
+    local addons = {}
+    pcall(function()
+        for index = 1, C_AddOns.GetNumAddOns() do
+            local name = C_AddOns.GetAddOnInfo(index)
+            if name ~= addonName and C_AddOns.IsAddOnLoaded(index) then addons[#addons + 1] = name end
+        end
+    end)
+    lines[#lines + 1] = ("Other addons (%d): %s"):format(#addons, table.concat(addons, ", "))
+    return lines
+end

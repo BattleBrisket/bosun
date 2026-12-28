@@ -1,3 +1,5 @@
+<img src=".github/logo.png" alt="Bosun logo: a brass bosun's call" width="160">
+
 # Bosun
 
 The pull is going sideways and somebody needs to interrupt the caster, but you can't type that and stay alive at the same time. Bosun is a small window of buttons for exactly that moment. Click one, and it sends your group a message you wrote ahead of time.
@@ -45,6 +47,7 @@ Grab Bosun from CurseForge with your addon manager. To install by hand, copy the
 | `/bosun resetusage` | Clear the sent checkmarks |
 | `/bosun comp` | Summarize what your group can do (DPS makeup, hard CC, dispels), in the same terms as the *When my group has…* filters. Only you see it. Retail only |
 | `/bosun where` | Print what the addon detects here: instance, group, chat channel, and matching callouts |
+| `/bosun report` | Open a bug report you can copy: versions, where you are, panel state and other addons, without names or messages |
 
 ## Bugs and ideas
 
