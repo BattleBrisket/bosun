@@ -3,8 +3,13 @@ local Core = addon.Core
 local Rule = Core.Alerts
 
 local Alerts = { windows = {}, editing = false }
+-- Seconds for the "Fade in" entry animation; short, so calls are readable at once.
+Alerts.FADE_IN = 0.3
 addon.Alerts = Alerts
-local normalizedSettings
+-- Settings tables already normalized and position-migrated.
+local normalized = setmetatable({}, { __mode = "k" })
+-- The settings the windows were last styled with.
+local appliedSettings
 local activeWindow
 local activeRow
 local reportedDisplayError = false
@@ -42,14 +47,18 @@ local KIT_SOUNDS = { ["kit:RAID_WARNING"] = "RAID_WARNING", ["kit:READY_CHECK"] 
 
 local secret = addon.IsSecret
 
+-- The settings in use: the active layout's own, or the shared ones.
 function Alerts.Settings()
     BosunDB = BosunDB or {}
-    if normalizedSettings == nil or normalizedSettings ~= BosunDB.alerts then
-        normalizedSettings = Rule.normalize(BosunDB.alerts)
-        BosunDB.alerts = normalizedSettings
-        migrateAllPositions(normalizedSettings)
+    local owner = Core.Layouts.alertsOwner(BosunDB, addon.window and addon.window.layout)
+    local settings = owner.alerts
+    if settings == nil or not normalized[settings] then
+        settings = Rule.normalize(settings)
+        owner.alerts = settings
+        normalized[settings] = true
+        migrateAllPositions(settings)
     end
-    return normalizedSettings
+    return settings
 end
 
 local function groupContext()
@@ -72,7 +81,16 @@ end
 local function isOwn(sender, guid)
     local playerGUID = UnitGUID and UnitGUID("player")
     if not secret(guid) and guid ~= nil and not secret(playerGUID) and playerGUID ~= nil then return guid == playerGUID end
-    local playerName = UnitName and UnitName("player")
+    local playerName
+    if addon.IsForever then playerName = addon.FullPlayerName("player")
+    elseif UnitName then playerName = UnitName("player") end
+    if addon.IsForever then
+        if not secret(sender) and type(sender) == "string" and not secret(playerName) and type(playerName) == "string" then
+            local name = addon.ChatPlayerName(sender)
+            return name ~= nil and name == playerName
+        end
+        return nil
+    end
     if not secret(sender) and sender ~= nil and not secret(playerName) and playerName ~= nil then
         local senderName = Ambiguate and Ambiguate(sender, "none") or sender
         if senderName == playerName then return true end
@@ -583,6 +601,22 @@ local function groupUnits()
     return units
 end
 
+-- Resolve readable Forever chat names when the event has no GUID.
+local function foreverSenderGUID(sender)
+    if not addon.IsForever or secret(sender) or type(sender) ~= "string" or not UnitGUID then return nil end
+    sender = addon.ChatPlayerName(sender)
+    if not sender then return nil end
+    local units = groupUnits()
+    units[#units + 1] = "player"
+    for _, unit in ipairs(units) do
+        local name = addon.FullPlayerName(unit)
+        if not secret(name) and type(name) == "string" and name == sender then
+            local guid = UnitGUID(unit)
+            if not secret(guid) and type(guid) == "string" then return guid end
+        end
+    end
+end
+
 -- Roles seen while the game still let the addon read them, by GUID and by
 -- name, saved so a reload keeps them. In instances the game can hide group
 -- members' GUIDs; a chat line whose sender is still readable then finds its
@@ -607,10 +641,15 @@ function Alerts.RecordRoles()
         if not secret(role) and ROLES[role] then
             local guid = UnitGUID(unit)
             if not secret(guid) and type(guid) == "string" then cache.byGUID[guid] = role end
-            local name, realm = UnitName(unit)
-            if not secret(name) and not secret(realm) and type(name) == "string" then
-                cache.byName[name] = role
-                if type(realm) == "string" and realm ~= "" then cache.byName[name .. "-" .. realm] = role end
+            if addon.IsForever then
+                local name = addon.FullPlayerName(unit)
+                if not secret(name) and type(name) == "string" then cache.byName[name] = role end
+            else
+                local name, realm = UnitName(unit)
+                if not secret(name) and not secret(realm) and type(name) == "string" then
+                    cache.byName[name] = role
+                    if type(realm) == "string" and realm ~= "" then cache.byName[name .. "-" .. realm] = role end
+                end
             end
         end
     end
@@ -624,7 +663,7 @@ local function senderRole(guid, sender, mine)
     local role
     if mine then
         role = UnitGroupRolesAssigned and UnitGroupRolesAssigned("player")
-        if (role == nil or role == "NONE") and GetSpecialization and GetSpecializationRole then
+        if (secret(role) or role == nil or role == "NONE") and GetSpecialization and GetSpecializationRole then
             local spec = GetSpecialization()
             role = spec and GetSpecializationRole(spec) or nil
         end
@@ -643,7 +682,12 @@ local function senderRole(guid, sender, mine)
         if (secret(role) or not ROLES[role]) and cache then
             role = readableGUID and cache.byGUID[guid] or nil
             if not role and not secret(sender) and type(sender) == "string" then
-                role = cache.byName[sender] or (Ambiguate and cache.byName[Ambiguate(sender, "none")]) or nil
+                if addon.IsForever then
+                    local name = addon.ChatPlayerName(sender)
+                    role = cache.byName[sender] or (name and cache.byName[name]) or nil
+                else
+                    role = cache.byName[sender] or (Ambiguate and cache.byName[Ambiguate(sender, "none")]) or nil
+                end
             end
         end
     end
@@ -718,6 +762,7 @@ local function display(window, style, text, sender, guid, own, battleNet, chatTy
     row.classA = nil
     -- Your own messages (and whispers you send) are yours to color.
     local speaker = (own or outgoing) and UnitGUID and UnitGUID("player") or guid
+    if addon.IsForever and (secret(speaker) or speaker == nil) then speaker = foreverSenderGUID(sender) end
     row.teammateColor = not sample and teammateColor(speaker) or nil
     row.editSample = sample == true
     row.growDirection = style.growDirection
@@ -782,6 +827,21 @@ local function display(window, style, text, sender, guid, own, battleNet, chatTy
         startSlide(window, (row.measured and row.layoutHeight or style.fontSize) + 2)
     elseif style.entryAnimation == "grow" then
         startPop(window, row, style, token)
+    elseif style.entryAnimation == "fade" then
+        -- Fades in over FADE_IN, the mirror of the fade-out. Being pushed out
+        -- or expiring replaces this OnUpdate and starts from the current alpha.
+        row:SetAlpha(0)
+        row.fadeInElapsed = 0
+        row:SetScript("OnUpdate", function(self, elapsed)
+            if self.token ~= token then
+                self:SetScript("OnUpdate", nil)
+                return
+            end
+            self.fadeInElapsed = self.fadeInElapsed + (elapsed or 0)
+            local alpha = math.min(1, self.fadeInElapsed / Alerts.FADE_IN)
+            self:SetAlpha(alpha)
+            if alpha >= 1 then self:SetScript("OnUpdate", nil) end
+        end)
     end
     if style.flash and not sample then
         flash(window, style)
@@ -848,6 +908,19 @@ local function savePosition(window)
     end
     placeWindow(window)
     if addon.Editor and addon.Editor.refreshSettings then addon.Editor:refreshSettings() end
+end
+
+local function startMove(window)
+    window.moving, window.moveCut = true, nil
+end
+
+-- The mouse release after a drag that a layout switch cut short (moveCut)
+-- saves nothing: the drag was saved then, to the style it began with.
+local function endMove(window)
+    window.moving = nil
+    if window.moveCut then return end
+    window.frame:StopMovingOrSizing()
+    savePosition(window)
 end
 
 local function positionChrome(window)
@@ -1053,13 +1126,11 @@ local function createWindow(style)
     frame:RegisterForDrag("LeftButton")
     frame:SetScript("OnDragStart", function(self)
         if window.editing then
+            startMove(window)
             self:StartMoving()
         end
     end)
-    frame:SetScript("OnDragStop", function(self)
-        self:StopMovingOrSizing()
-        savePosition(window)
-    end)
+    frame:SetScript("OnDragStop", function() endMove(window) end)
     frame:SetScript("OnMouseUp", function(_, button)
         if button == "RightButton" and window.editing then
             Alerts.SetEditing(false)
@@ -1081,13 +1152,11 @@ local function createWindow(style)
     frame.grip:Hide()
     frame.grip:SetScript("OnMouseDown", function(_, button)
         if button == "LeftButton" and window.editing then
+            startMove(window)
             frame:StartSizing("RIGHT")
         end
     end)
-    frame.grip:SetScript("OnMouseUp", function()
-        frame:StopMovingOrSizing()
-        savePosition(window)
-    end)
+    frame.grip:SetScript("OnMouseUp", function() endMove(window) end)
     setInteractive(frame, false)
     return window
 end
@@ -1154,6 +1223,7 @@ end
 -- settings need.
 function Alerts.ApplySettings(styleUID, keys)
     local settings = Alerts.Settings()
+    appliedSettings = settings
     migrateAllPositions(settings)
     local live = {}
     local released = {}
@@ -1164,13 +1234,17 @@ function Alerts.ApplySettings(styleUID, keys)
         local frame = window and window.frame
         local targeted = styleUID == nil or styleUID == style.uid
         if window and window.growDirection ~= style.growDirection then
-            local height = math.floor(frame:GetHeight() + .5)
-            if window.growDirection == "up" then
-                style.y = style.y + height
-            else
-                style.y = style.y - height
+            -- Only a changed style moves its anchored edge; another layout's
+            -- copy of the style already has its own position.
+            if window.style == style then
+                local height = math.floor(frame:GetHeight() + .5)
+                if window.growDirection == "up" then
+                    style.y = style.y + height
+                else
+                    style.y = style.y - height
+                end
+                Alerts.ClampPosition(style, height)
             end
-            Alerts.ClampPosition(style, height)
             window.growDirection = style.growDirection
             positionChrome(window)
         end
@@ -1320,6 +1394,36 @@ function Alerts.SetEditing(editing, styleUID)
     end
 end
 
+-- Call when the layout, or its choice of alert settings, may have changed:
+-- moves every window over to the settings now in use.
+function Alerts.SettingsChanged()
+    local settings = Alerts.Settings()
+    if settings == appliedSettings then return end
+    -- The windows still hold their old styles here, so a drag saves to those.
+    for _, window in pairs(Alerts.windows) do
+        if window.moving then
+            endMove(window)
+            window.moveCut = true
+        end
+    end
+    if Alerts.editing then Alerts.SetEditing(false) end
+    Alerts.ApplySettings()
+    for _, window in pairs(Alerts.windows) do
+        if settings.enabled then
+            trimToMax(window, window.style)
+        else
+            for index = #window.rows, 1, -1 do recycle(window, window.rows[index]) end
+        end
+    end
+end
+
+-- Gives the active layout alert settings of its own, or returns it to the
+-- shared ones.
+function Alerts.SetLayoutOwn(own)
+    Core.Layouts.setOwnAlerts(addon.window.layout, own, Alerts.Settings())
+    Alerts.SettingsChanged()
+end
+
 function Alerts.IsEditing()
     return Alerts.editing
 end
@@ -1366,7 +1470,11 @@ end
 
 -- One numbered sample per call, cycling senders and lengths, so repeated
 -- clicks show alerts entering, stacking, wrapping, and the oldest dropping.
+-- The first three say what alerts are for, so they suit a screenshot.
 local TEST_SAMPLES = {
+    { "Brannic", "Team messages show up here, just like DBM and BigWigs alerts", false },
+    { "Mirelle", "Party and raid messages get their own sound", false },
+    { "Tazjin", "Eyes on the fight, not down in the corner reading chat", false },
     { "Teammate", "Kicking the next cast", false },
     { "You", "Pulling in 3", true },
     { "Averyverylongcharactername", "Long names end in an ellipsis in the name column", false },
@@ -1377,8 +1485,8 @@ function Alerts.Test(styleUID)
     local sample = TEST_SAMPLES[(Alerts.testCount - 1) % #TEST_SAMPLES + 1]
     local settings = Alerts.Settings()
     local style = Rule.styleByUID(settings, styleUID) or settings.styles[1]
-    -- Own samples follow "Show my own messages", like real ones.
-    local own = sample[3] and settings.showOwn
+    -- Own samples follow the style's "Show my own messages", like real ones.
+    local own = sample[3] and style.showOwn
     local sender = own and sample[1] or (sample[3] and "Teammate" or sample[1])
     Alerts.guardedDisplay("#" .. Alerts.testCount .. " " .. sample[2], sender, nil, own, false, "PARTY", nil, style)
 end
@@ -1407,15 +1515,15 @@ function Alerts.guardedDisplay(text, sender, guid, own, battleNet, chatType, inf
 end
 
 local events = CreateFrame("Frame")
-for _, event in ipairs(EVENTS) do events:RegisterEvent(event) end
+for _, event in ipairs(EVENTS) do addon.RegisterEventSafe(events, event) end
 events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("UPDATE_CHAT_COLOR")
 events:RegisterEvent("UI_SCALE_CHANGED")
-events:RegisterEvent("DISPLAY_SIZE_CHANGED")
+addon.RegisterEventSafe(events, "DISPLAY_SIZE_CHANGED")
 events:RegisterEvent("GROUP_ROSTER_UPDATE")
 -- Moments the group's roles are readable: save them for later (see RecordRoles).
 local ROLE_EVENTS = { "PLAYER_ROLES_ASSIGNED", "READY_CHECK", "PLAYER_ENTERING_WORLD", "CHALLENGE_MODE_START" }
-for _, event in ipairs(ROLE_EVENTS) do events:RegisterEvent(event) end
+for _, event in ipairs(ROLE_EVENTS) do addon.RegisterEventSafe(events, event) end
 
 -- Windows are placed again whenever the UI's size changes, including when a UI
 -- addon rescales UIParent after login without a scale event.

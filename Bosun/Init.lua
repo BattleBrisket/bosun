@@ -1,7 +1,9 @@
 local addonName, addon = ...
 
+addon.IsForever = WOW_PROJECT_CAMELOT ~= nil and WOW_PROJECT_ID == WOW_PROJECT_CAMELOT
+
 addon.name = addonName
-addon.version = "0.1.0"
+addon.version = "0.2.0"
 addon.Core = addon.Core or {}
 
 local sequence = 0
@@ -26,6 +28,45 @@ end
 -- Midnight secret values may only be passed to the game, never inspected.
 function addon.IsSecret(value)
     return issecretvalue ~= nil and issecretvalue(value) == true
+end
+-- Some clients do not know every Retail event.
+function addon.RegisterEventSafe(frame, event)
+    return pcall(frame.RegisterEvent, frame, event)
+end
+
+-- Chat names can carry a realm suffix even when unit names do not.
+function addon.ChatPlayerName(name)
+    if addon.IsSecret(name) or type(name) ~= "string" then return nil end
+    if type(Ambiguate) == "function" then
+        local ok, result = pcall(Ambiguate, name, "none")
+        if not ok or addon.IsSecret(result) or type(result) ~= "string" then return nil end
+        return result
+    end
+    return name
+end
+-- The realm name, or nil when the client has none (Forever returns "").
+function addon.RealmName()
+    if type(GetRealmName) ~= "function" then return nil end
+    local ok, value = pcall(GetRealmName)
+    if not ok or addon.IsSecret(value) or type(value) ~= "string" or value == "" then return nil end
+    return value
+end
+
+function addon.FullPlayerName(unit)
+    if not UnitName then return nil end
+    local name, second
+    if addon.IsForever then
+        local ok
+        ok, name, second = pcall(UnitName, unit)
+        if not ok then return nil end
+    else
+        name, second = UnitName(unit)
+    end
+    if addon.IsSecret(name) or addon.IsSecret(second) or type(name) ~= "string" or name == "" then return nil end
+    if type(second) == "string" and second ~= "" then
+        return name .. (addon.IsForever and " " or "-") .. second
+    end
+    return name
 end
 function addon.LogEnabled()
     return type(BosunDB) == "table" and type(BosunDB.settings) == "table" and BosunDB.settings.debugLog == true

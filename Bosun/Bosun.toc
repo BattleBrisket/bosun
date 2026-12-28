@@ -1,8 +1,12 @@
-## Interface: 120105
+## Interface: 120105, 16001
 ## Title: Bosun
 ## Notes: Secure, click-only group callouts
+## IconTexture: Interface\AddOns\Bosun\Media\Icon
+## AddonCompartmentFunc: Bosun_OnAddonCompartmentClick
+## AddonCompartmentFuncOnEnter: Bosun_OnAddonCompartmentEnter
+## AddonCompartmentFuncOnLeave: Bosun_OnAddonCompartmentLeave
 ## Author: BattleBrisket
-## Version: 0.1.0
+## Version: 0.2.0
 ## X-Curse-Project-ID: 1836734
 ## SavedVariables: BosunDB, BosunIconCache
 
@@ -23,7 +27,9 @@ Core/Alerts.lua
 Core/UsageState.lua
 Core/ImportExport.lua
 Data/InstanceCatalog.lua
+Data/TrashAbilities.lua
 Data/JournalCatalog.lua
+Data/ForeverCatalog.lua
 Data/BossRooms.lua
 Seed.lua
 Send/Feasibility.lua
@@ -31,6 +37,7 @@ Runtime/Window.lua
 Runtime/BossContext.lua
 Runtime/Debug.lua
 Runtime/Slash.lua
+Runtime/Launcher.lua
 Runtime/Advertise.lua
 Runtime/Alerts.lua
 Runtime/ActionBar.lua
@@ -39,6 +46,8 @@ Runtime/Share.lua
 Runtime/ChatProbe.lua
 Runtime/BossProbe.lua
 Runtime/RunProbe.lua
+Runtime/ManaProbe.lua
 UI/Editor.lua
 UI/IconPicker.lua
+UI/AbilityPicker.lua
 UI/TestMode.lua

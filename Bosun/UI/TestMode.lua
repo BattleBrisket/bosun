@@ -8,10 +8,20 @@ addon.TestMode = TestMode
 
 local FRAME_WIDTH, FRAME_HEIGHT = 440, 470
 local LEFT = 20
+-- The intro starts 34 px down; the "Me" caption sat at 76 px with three
+-- intro lines. Lines past that grow the window instead of overlapping.
+local INTRO_TOP, INTRO_GAP, INTRO_ROOM = 34, 6, 36
+-- The result text starts this far below the "Me" caption; the bottom
+-- buttons take BOTTOM_ROOM px, and the window grows to keep the text above them.
+local STATUS_TOP, BOTTOM_ROOM = 270, 48
 local MEMBER_SLOTS = 4
 
 -- Places without a specific instance. Global callouts filter on these types.
-local PLACES = {
+local PLACES = addon.IsForever and {
+    { value = "world", text = "Open world (no instance)", contentType = "world" },
+    { value = "type:dungeon", text = "Any dungeon", contentType = "dungeon", inInstance = true },
+    { value = "type:battleground", text = "Any battleground", contentType = "battleground", inInstance = true },
+} or {
     { value = "world", text = "Open world (no instance)", contentType = "world" },
     { value = "type:dungeon", text = "Any dungeon", contentType = "dungeon", inInstance = true },
     { value = "type:raid", text = "Any raid", contentType = "raid", inInstance = true },
@@ -59,6 +69,7 @@ end
 
 local function specs(classID)
     local result = {}
+    if addon.IsForever or not GetSpecializationInfoForClassID then return result end
     local count = GetNumSpecializationsForClassID and GetNumSpecializationsForClassID(classID) or 0
     for index = 1, count do
         local specID, name, _, _, role = GetSpecializationInfoForClassID(classID, index)
@@ -83,7 +94,7 @@ local function classSpecText(classID, specID, emptyText)
     local class = classID and classByID(classID)
     if not class then return emptyText end
     local spec = specInfo(classID, specID)
-    return colored(class, spec and (spec.name .. " " .. class.name) or (class.name .. " (any spec)"))
+    return colored(class, addon.IsForever and class.name or (spec and (spec.name .. " " .. class.name) or (class.name .. " (any spec)")))
 end
 
 -- State ----------------------------------------------------------------------
@@ -92,7 +103,7 @@ end
 function TestMode:reset()
     local classID = select(3, UnitClass("player"))
     local specIndex = GetSpecialization and GetSpecialization()
-    local specID = specIndex and GetSpecializationInfo(specIndex) or nil
+    local specID = specIndex and GetSpecializationInfo and GetSpecializationInfo(specIndex) or nil
     local members = {}
     for index, member in ipairs(addon.GroupInfo and addon.GroupInfo.members() or {}) do
         if index > MEMBER_SLOTS then break end
@@ -113,7 +124,7 @@ function TestMode:reset()
         instance = instance, members = members,
         groupType = (IsInGroup(LE_PARTY_CATEGORY_INSTANCE) and "instance") or (IsInRaid() and "raid")
             or (IsInGroup() and "party") or "none",
-        combat = false,
+        combat = false, mythicPlus = false,
     }
 end
 
@@ -122,7 +133,12 @@ function TestMode:context()
     local role = state.role
     if role == "AUTO" then
         local spec = specInfo(state.classID, state.specID)
-        role = spec and spec.role or "NONE"
+        if addon.IsForever then
+            local assigned = UnitGroupRolesAssigned and UnitGroupRolesAssigned("player")
+            role = not addon.IsSecret(assigned) and assigned or "NONE"
+        else
+            role = spec and spec.role or "NONE"
+        end
     end
     local party = {}
     for index = 1, MEMBER_SLOTS do
@@ -132,6 +148,7 @@ function TestMode:context()
     end
     local context = { classID = state.classID, specID = state.specID, role = role, talents = true, party = party,
         inGroup = state.groupType ~= "none", groupType = state.groupType, combat = state.combat,
+        mythicPlus = not addon.IsForever and state.mythicPlus == true,
         groupContent = (state.groupType == "raid" and "raid") or (state.groupType ~= "none" and "dungeon") or nil }
     context.channel = addon.Core.Channel.decide({ inGroup = context.inGroup,
         instanceGroup = state.groupType == "instance", raid = state.groupType == "raid" })
@@ -160,15 +177,15 @@ local function currentScopeOverride()
     local override = window and window.override
     if window and window.pendingOverrideSet then override = window.pendingOverride end
     if not (override and override.kind == "scope" and override.where and override.where.scope) then return nil end
-    return { kind = "scope", sends = true, where = { scope = override.where.scope } }
+    return { kind = "scope", sends = true, where = { scope = override.where.scope, reveal = override.where.reveal } }
 end
 
-function TestMode:SetRestoreScope(scope)
+function TestMode:SetRestoreScope(scope, reveal)
     if scope == "auto" then
         self.restoreOverride = nil
         return
     end
-    self.restoreOverride = { kind = "scope", sends = true, where = { scope = scope } }
+    self.restoreOverride = { kind = "scope", sends = true, where = { scope = scope, reveal = reveal } }
 end
 
 -- UI -------------------------------------------------------------------------
@@ -204,15 +221,30 @@ end
 -- Class submenus with a radio per spec (and optionally "any spec").
 local function addClassSpecMenu(root, isSelected, choose, allowAnySpec)
     for _, class in ipairs(classes()) do
-        local submenu = root:CreateButton(colored(class, class.name))
-        if allowAnySpec then
-            submenu:CreateRadio("Any spec (not inspected yet)", isSelected, choose, { classID = class.id })
-            submenu:CreateDivider()
-        end
-        for _, spec in ipairs(specs(class.id)) do
-            submenu:CreateRadio(spec.name, isSelected, choose, { classID = class.id, specID = spec.id })
+        if addon.IsForever then
+            root:CreateRadio(colored(class, class.name), isSelected, choose, { classID = class.id })
+        else
+            local submenu = root:CreateButton(colored(class, class.name))
+            if allowAnySpec then
+                submenu:CreateRadio("Any spec (not inspected yet)", isSelected, choose, { classID = class.id })
+                submenu:CreateDivider()
+            end
+            for _, spec in ipairs(specs(class.id)) do
+                submenu:CreateRadio(spec.name, isSelected, choose, { classID = class.id, specID = spec.id })
+            end
         end
     end
+end
+
+-- Grows the window by however much the intro wraps past three lines, and
+-- further when the result text would reach the bottom buttons.
+function TestMode:fitHeight()
+    local frame, intro = self.frame, self.intro
+    if not (frame and intro) then return end
+    local introHeight = math.ceil(intro:GetStringHeight() or 0)
+    local statusHeight = self.status and math.ceil(self.status:GetStringHeight() or 0) or 0
+    local needed = INTRO_TOP + introHeight + INTRO_GAP + STATUS_TOP + statusHeight + BOTTOM_ROOM
+    frame:SetHeight(math.max(FRAME_HEIGHT + math.max(0, introHeight - INTRO_ROOM), needed))
 end
 
 local function build()
@@ -235,15 +267,25 @@ local function build()
     TestMode.frame = frame
 
     local intro = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    intro:SetPoint("TOPLEFT", LEFT, -34)
+    intro:SetPoint("TOPLEFT", LEFT, -INTRO_TOP)
     intro:SetWidth(FRAME_WIDTH - 2 * LEFT)
     intro:SetJustifyH("LEFT")
     intro:SetSpacing(2)
     intro:SetText("The callout panel shows what it would in the situation below. Clicking a callout shows in your chat window what would be sent, and where; nothing is actually sent. Close this window to leave test mode.")
+    TestMode.intro = intro
+
+    -- Everything below hangs from the intro's bottom edge, so a longer wrap
+    -- (bigger fonts, other locales) pushes it down instead of overlapping.
+    -- Offsets are from where the "Me" caption sits.
+    local top = CreateFrame("Frame", nil, frame)
+    top:SetSize(1, 1)
+    top:SetPoint("TOPLEFT", intro, "BOTTOMLEFT", -LEFT, -INTRO_GAP)
+    TestMode.layoutTop = top
+    local function place(region, x, y) region:SetPoint("TOPLEFT", top, "TOPLEFT", x, y) end
 
     -- Me.
     local me = makeCaption(frame, "Me")
-    me:SetPoint("TOPLEFT", LEFT, -76)
+    place(me, LEFT, 0)
     TestMode.meDropdown = makeDropdown(frame, 220, function(_, root)
         local state = TestMode.state
         addClassSpecMenu(root,
@@ -251,7 +293,7 @@ local function build()
             function(value) state.classID, state.specID = value.classID, value.specID; TestMode:apply() end,
             false)
     end)
-    TestMode.meDropdown:SetPoint("TOPLEFT", LEFT, -94)
+    place(TestMode.meDropdown, LEFT, -18)
     TestMode.roleDropdown = makeDropdown(frame, 170, function(_, root)
         for _, role in ipairs(ROLES) do
             root:CreateRadio(role.text,
@@ -264,7 +306,7 @@ local function build()
 
     -- Instance.
     local where = makeCaption(frame, "Where")
-    where:SetPoint("TOPLEFT", LEFT, -132)
+    place(where, LEFT, -56)
     TestMode.instanceDropdown = makeDropdown(frame, FRAME_WIDTH - 2 * LEFT, function(_, root)
         local function isSelected(value) return TestMode.state.instance == value end
         local function choose(value)
@@ -278,11 +320,11 @@ local function build()
             editor:addInstanceMenu(root, isSelected, choose, editor.instanceCounts and editor:instanceCounts())
         end
     end)
-    TestMode.instanceDropdown:SetPoint("TOPLEFT", LEFT, -150)
+    place(TestMode.instanceDropdown, LEFT, -74)
 
     -- Group.
     local group = makeCaption(frame, "My group")
-    group:SetPoint("TOPLEFT", LEFT, -188)
+    place(group, LEFT, -112)
     TestMode.groupDropdown = makeDropdown(frame, 200, function(_, root)
         for _, groupType in ipairs(GROUP_TYPES) do
             root:CreateRadio(groupType.text,
@@ -316,7 +358,7 @@ local function build()
             addClassSpecMenu(root, isSelected, choose, true)
         end)
         local column, row = (slot - 1) % 2, math.floor((slot - 1) / 2)
-        dropdown:SetPoint("TOPLEFT", LEFT + column * (memberWidth + 10), -218 - row * 32)
+        place(dropdown, LEFT + column * (memberWidth + 10), -142 - row * 32)
         TestMode.memberDropdowns[slot] = dropdown
     end
 
@@ -325,13 +367,20 @@ local function build()
         TestMode.state.combat = value
         TestMode:apply()
     end)
-    TestMode.combatCheck:SetPoint("TOPLEFT", LEFT - 4, -288)
+    place(TestMode.combatCheck, LEFT - 4, -212)
+    if not addon.IsForever then
+        TestMode.mythicPlusCheck = makeCheck(frame, "In a Mythic+ key or raid boss fight", function(value)
+            TestMode.state.mythicPlus = value
+            TestMode:apply()
+        end)
+        place(TestMode.mythicPlusCheck, LEFT + 150, -212)
+    end
 
     -- Result.
     local result = makeCaption(frame, "Result")
-    result:SetPoint("TOPLEFT", LEFT, -326)
+    place(result, LEFT, -250)
     TestMode.status = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    TestMode.status:SetPoint("TOPLEFT", LEFT, -346)
+    place(TestMode.status, LEFT, -STATUS_TOP)
     TestMode.status:SetWidth(FRAME_WIDTH - 2 * LEFT)
     TestMode.status:SetJustifyH("LEFT")
     TestMode.status:SetSpacing(3)
@@ -347,6 +396,7 @@ local function build()
     exitButton:SetText("Exit test mode")
     exitButton:SetScript("OnClick", function() frame:Hide() end)
 
+    frame:SetScript("OnShow", function() TestMode:fitHeight() end)
     frame:SetScript("OnHide", function()
         if addon.window then addon.window:SetOverride(TestMode.restoreOverride) end
         TestMode.restoreOverride = nil
@@ -384,6 +434,7 @@ function TestMode:refresh()
         if groupType.value == state.groupType then self.groupDropdown:OverrideText(groupType.text) end
     end
     self.combatCheck:SetChecked(state.combat)
+    if self.mythicPlusCheck then self.mythicPlusCheck:SetChecked(state.mythicPlus) end
 end
 
 -- A simulated send: the lines chat would show, marked as a test.
@@ -397,7 +448,9 @@ function TestMode.echo(message, chatType)
     if not macro then return end
     local info = ChatTypeInfo and ChatTypeInfo[chatType] or {}
     local r, g, b = info.r or 1, info.g or 1, info.b or 1
-    local name = UnitName("player") or "You"
+    local name
+    if addon.IsForever then name = addon.FullPlayerName("player") or "You"
+    else name = UnitName("player") or "You" end
     local class = TestMode.state and classByID(TestMode.state.classID)
     local who = "[" .. colored(class, name) .. "]"
     for line in (macro .. "\n"):gmatch("(.-)\n") do
@@ -432,9 +485,12 @@ function TestMode.onRender(count, hiddenReason)
         text = text .. "\n|cffff8040For real, the panel would be hidden: " .. hiddenReason .. ".|r"
     end
     TestMode.status:SetText(text)
+    TestMode:fitHeight()
 end
 
 function addon.OpenTestMode(preselectedInstance)
+    -- Building sets up the menus, which read the state at once.
+    if not TestMode.state then TestMode:reset() end
     local frame = build()
     if frame:IsShown() then
         if preselectedInstance then
@@ -450,12 +506,14 @@ function addon.OpenTestMode(preselectedInstance)
         TestMode.state.instance = preselectedInstance
     elseif TestMode.restoreOverride then
         local scope = TestMode.restoreOverride.where.scope
-        TestMode.state.instance = scope == "global" and "world" or scope
+        -- A collection is no place: keep where the player really is.
+        if not scope:find("^collection:") then TestMode.state.instance = scope == "global" and "world" or scope end
     end
     frame:Show()
     TestMode:apply()
     if InCombatLockdown() then
         TestMode.status:SetText("|cffff8040In combat: the panel updates when combat ends.|r")
+        TestMode:fitHeight()
     end
 end
 

@@ -30,16 +30,19 @@ local function groupUnits()
     return others
 end
 
--- { { classID = n, specID = n|nil, talents = table|nil }, ... } for everyone in the group but the player.
+-- Members with unreadable data still count as unknown for group filters.
 function GroupInfo.members()
     local members = {}
     for _, unit in ipairs(groupUnits()) do
         local classID = readable(select(3, UnitClass(unit)))
         local guid = readable(UnitGUID(unit))
-        if classID then
-            members[#members + 1] = { classID = classID, specID = guid and GroupInfo.specs[guid] or nil,
-                talents = guid and GroupInfo.talents[guid] or nil }
+        local role
+        if type(UnitGroupRolesAssigned) == "function" then
+            local ok, value = pcall(UnitGroupRolesAssigned, unit)
+            if ok and not addon.IsSecret(value) and type(value) == "string" and value ~= "NONE" then role = value end
         end
+        members[#members + 1] = { classID = classID, specID = guid and GroupInfo.specs[guid] or nil,
+            talents = guid and GroupInfo.talents[guid] or nil, role = role }
     end
     return members
 end
@@ -228,12 +231,62 @@ function GroupInfo.onInspectReady(guid)
     if changed then notifyChanged() end
 end
 
+-- /bosun comp (Retail only): what the group can do, to suggest group filters. Printed only
+-- for the player.
+function GroupInfo.PrintSummary()
+    local Filters = addon.Core.Filters
+    local context = addon.PlayerContext()
+    local player = { classID = context.classID, specID = context.specID, role = context.role, talents = context.talents }
+    local summary = Filters.summary(context.party, player)
+    local function line(label, names)
+        if #names > 0 then print("  |cffffd100" .. label .. ":|r " .. table.concat(names, ", ")) end
+    end
+    local function orNone(names) return #names > 0 and names or { "none" } end
+
+    local size = #context.party + 1
+    addon.Print(size == 1 and "what you can do (not in a group):" or ("what your group can do (%d players):"):format(size))
+
+    local caster, melee = summary.dps.caster, summary.dps.melee
+    local makeup = "none known"
+    if caster == "only" or melee == "only" then makeup = "only " .. (caster and "caster" or "melee")
+    elseif caster and melee then makeup = "caster and melee"
+    elseif caster or melee then makeup = (caster and "caster" or "melee") .. ", others not known yet" end
+    line("DPS", { makeup })
+
+    local common, limited, untaken, unknown = {}, {}, {}, {}
+    for _, cc in ipairs(Filters.CC) do
+        local state = summary.cc[cc.id]
+        local name = cc.name .. (cc.limit and " (" .. cc.limit .. ")" or "")
+        if state == "yes" then table.insert(cc.common and common or limited, name)
+        elseif state == "no" then untaken[#untaken + 1] = cc.name
+        elseif state == "unknown" then unknown[#unknown + 1] = cc.name end
+    end
+    line("Hard CC", orNone(common))
+    line("Limited CC", limited)
+    line("CC talents not taken", untaken)
+
+    local can, cannot = {}, {}
+    for _, dispel in ipairs(Filters.DISPELS) do
+        local state = summary.dispels[dispel.id]
+        local name = dispel.label:gsub(" dispel$", ""):gsub(" removal$", ""):lower()
+        if state == "yes" then can[#can + 1] = name
+        elseif state == "no" then cannot[#cannot + 1] = name
+        else unknown[#unknown + 1] = name .. " dispel" end
+    end
+    line("Can dispel", orNone(can))
+    line("Can't dispel", cannot)
+    line("Not known yet", unknown)
+    if #unknown > 0 and size > 1 then
+        print("  |cff999999Teammates are checked when in range and out of combat; try again shortly.|r")
+    end
+end
+
 local events = CreateFrame("Frame")
 events:RegisterEvent("GROUP_ROSTER_UPDATE")
 events:RegisterEvent("PLAYER_ENTERING_WORLD")
 events:RegisterEvent("PLAYER_REGEN_ENABLED")
-events:RegisterEvent("INSPECT_READY")
-events:RegisterEvent("PLAYER_SPECIALIZATION_CHANGED")
+addon.RegisterEventSafe(events, "INSPECT_READY")
+addon.RegisterEventSafe(events, "PLAYER_SPECIALIZATION_CHANGED")
 events:SetScript("OnEvent", function(_, event, arg)
     if event == "INSPECT_READY" then
         GroupInfo.onInspectReady(arg)

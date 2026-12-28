@@ -1,0 +1,5 @@
+<Bindings>
+	<Binding name="BOSUN_OPEN_COLLECTION" category="BINDING_HEADER_BOSUN">
+		Bosun_OpenCollection()
+	</Binding>
+</Bindings>

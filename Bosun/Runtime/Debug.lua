@@ -114,5 +114,5 @@ do
         end
     end)
     -- Registering an event this client does not have would error.
-    for _, event in ipairs({ "PING_SYSTEM_ERROR", "CHAT_MSG_PING" }) do pcall(probe.RegisterEvent, probe, event) end
+    for _, event in ipairs({ "PING_SYSTEM_ERROR", "CHAT_MSG_PING" }) do addon.RegisterEventSafe(probe, event) end
 end

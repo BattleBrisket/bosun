@@ -155,6 +155,10 @@ local function sanitizeGroups(db)
         uid = uid,
         name = name,
         contentTypes = cleanContentTypes(group.contentTypes, true),
+        -- A collection: shown only when opened by hand.
+        manual = group.manual == true or nil,
+        -- Switched off as a whole; a collection has no such switch.
+        off = group.off == true and group.manual ~= true or nil,
         order = type(group.order) == "number" and group.order or #clean,
       }
       ids[item.id] = item
@@ -173,7 +177,7 @@ end
 
 local function recoveredGroup(db, groups)
   for _, group in ipairs(db.groups) do
-    if group.name:lower() == "recovered" then return group end
+    if group.name:lower() == "recovered" and not group.manual then return group end
   end
   local names = {}
   for _, group in ipairs(db.groups) do names[group.name:lower()] = true end
@@ -192,6 +196,7 @@ local function sanitize(db)
     if type(db[key]) ~= "table" then db[key] = {} end
   end
   local groups = sanitizeGroups(db)
+  local recovered
   for id, message in pairs(db.messages) do
     if type(message) ~= "table" or type(message.label) ~= "string" then
       db.messages[id] = nil
@@ -200,7 +205,8 @@ local function sanitize(db)
     else
       if message.scope.kind == "global" then
         if type(message.scope.group) ~= "string" or not groups[message.scope.group] then
-          message.scope.group = recoveredGroup(db, groups).id
+          recovered = recovered or recoveredGroup(db, groups)
+          message.scope.group = recovered.id
         end
         message.scope.contentTypes = nil
         message.scope.bosses = nil
@@ -371,6 +377,7 @@ local function migrateV5(db)
         local candidate = uniqueName(splitName(group.name, partition.types), names)
         names[candidate:lower()] = true
         local split = Schema.newGroup(candidate, partition.types)
+        split.manual, split.off = group.manual, group.off
         -- Standalone migration (and deterministic tests) may not have the
         -- runtime ID generator. Do not let a generated split replace the
         -- recovered group or another existing group.

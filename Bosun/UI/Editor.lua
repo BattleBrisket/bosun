@@ -1,4 +1,4 @@
--- Callout editor. Layout and behavior follow docs/EDITOR-DESIGN.md.
+-- Callout editor.
 local addonName, addon = ...
 local Core = addon.Core
 local Catalog = addon.Catalog
@@ -10,8 +10,10 @@ local unpackValues = table.unpack or unpack
 local Editor = {
     collapsedGroups = {},  -- list group key -> true when collapsed
     filter = "all",      -- list filter: "all", "group:<id>", "category:<key>", or a catalog instance ID
-    mode = "empty",      -- "empty" (nothing selected), "new", or "edit"
+    mode = "empty",      -- "empty" (nothing selected), "new", "edit", "separator", "group", or a full page
     selectedID = nil,
+    pageGroupID = nil,   -- the group whose page is shown in "group" mode
+    pageSelection = {},  -- callouts ticked in that page's list, by ID
     dirty = false,
     form = nil,          -- working copy of the scope/filter state being edited
     exportSelection = {},
@@ -30,11 +32,43 @@ local MARKERS = {
     { token = "star", icon = 1 }, { token = "circle", icon = 2 }, { token = "diamond", icon = 3 }, { token = "triangle", icon = 4 },
     { token = "moon", icon = 5 }, { token = "square", icon = 6 }, { token = "cross", icon = 7 }, { token = "skull", icon = 8 },
 }
-local PVE_TYPES = { "dungeon", "raid", "delve", "scenario", "world" }
-local ALL_TYPES = { "dungeon", "raid", "delve", "scenario", "world", "battleground", "arena" }
+local PVE_TYPES = addon.IsForever and { "dungeon", "world" } or { "dungeon", "raid", "delve", "scenario", "world" }
+local ALL_TYPES = addon.IsForever and { "dungeon", "world", "battleground" } or { "dungeon", "raid", "delve", "scenario", "world", "battleground", "arena" }
 local TYPE_LABELS = {
     dungeon = "Dungeon", raid = "Raid", delve = "Delve", scenario = "Scenario", world = "Open world",
     battleground = "Battleground", arena = "Arena",
+}
+local TYPE_PLACES = { -- in a sentence: "shows in ..."
+    dungeon = "dungeons", raid = "raids", delve = "delves", scenario = "scenarios", world = "the open world",
+    battleground = "battlegrounds", arena = "arenas",
+}
+local TYPE_PLACE = { -- and "you're in ..."
+    dungeon = "a dungeon", raid = "a raid", delve = "a delve", scenario = "a scenario", world = "the open world",
+    battleground = "a battleground", arena = "an arena",
+}
+-- Why a group or a callout isn't on the panel, by window:GroupReport's reasons.
+local NOT_SHOWING = {
+    ["group off"] = "the group is off.",
+    ["no callouts"] = "it has no callouts.",
+    ["all off"] = "all its callouts are off.",
+    filters = "none of its callouts' filters match right now.",
+    ["test filters"] = "none of its callouts' filters match in test mode.",
+    waiting = "the panel updates after combat.",
+    disabled = "it is off.",
+    ["mythic+"] = "it hides in Mythic+.",
+    ["raid boss"] = "it hides during raid boss fights.",
+    class = "your class or spec doesn't match.",
+    spec = "your class or spec doesn't match.",
+    role = "your role doesn't match.",
+    party = "your group doesn't match.",
+}
+local PANEL_HIDDEN = {
+    ["hidden by hand"] = "you hid the panel. /bosun show brings it back.",
+    ["not in a group"] = "the panel hides when you're not in a group.",
+    ["not in an instance"] = "the panel hides when you're not in an instance.",
+    role = "the panel hides for your role.",
+    combat = "the panel hides in combat.",
+    collapsed = "the panel is collapsed.",
 }
 local MAX_LABEL = 40
 local ROLES = { { id = "TANK", label = "Tank" }, { id = "HEALER", label = "Healer" }, { id = "DAMAGER", label = "DPS" } }
@@ -71,17 +105,18 @@ local function toList(set)
     return list
 end
 
--- Party filter entries are stored as class/spec, group, CC, or dispel entries.
-local function partyKey(classID, specID, group, cc, state, dispel)
+-- Party filter entries are stored as class/spec, group, CC, dispel, or DPS entries.
+local function partyKey(classID, specID, group, cc, state, dispel, dps)
     if group then return "group:" .. group end
     if cc then return "cc:" .. cc .. ":" .. (state or "selected") end
     if dispel then return "dispel:" .. dispel .. ":" .. (state or "any") end
+    if dps then return "dps:" .. dps .. ":" .. (state or "any") end
     return tostring(classID) .. ":" .. (specID and tostring(specID) or "any")
 end
 
 local function entryKey(entry)
     if type(entry) ~= "table" then return nil end
-    return partyKey(entry.classID, entry.specID, entry.group, entry.cc, entry.state, entry.dispel)
+    return partyKey(entry.classID, entry.specID, entry.group, entry.cc, entry.state, entry.dispel, entry.dps)
 end
 
 local function partyEntries(set)
@@ -90,10 +125,12 @@ local function partyEntries(set)
         local group = key:match("^group:([%w_%-]+)$")
         local cc, state = key:match("^cc:([%w_%-]+):([%a]+)$")
         local dispel, dispelState = key:match("^dispel:([%w_%-]+):([%a]+)$")
+        local dps, dpsState = key:match("^dps:([%a]+):([%a]+)$")
         local classID, specID = key:match("^(%d+):(%w+)$")
         if group then entries[#entries + 1] = { group = group }
         elseif cc and (state == "selected" or state == "unselected") then entries[#entries + 1] = { cc = cc, state = state }
         elseif dispel and (dispelState == "any" or dispelState == "none") then entries[#entries + 1] = { dispel = dispel, state = dispelState }
+        elseif (dps == "caster" or dps == "melee") and (dpsState == "any" or dpsState == "only") then entries[#entries + 1] = { dps = dps, state = dpsState }
         elseif classID then entries[#entries + 1] = { classID = tonumber(classID), specID = tonumber(specID) } end
     end
     table.sort(entries, function(a, b)
@@ -121,6 +158,13 @@ local function partyEntries(set)
             end
             return a.dispel ~= nil
         end
+        if a.dps or b.dps then
+            if a.dps and b.dps then
+                if a.dps ~= b.dps then return a.dps == "caster" end
+                return a.state == "any" and b.state ~= "any"
+            end
+            return a.dps ~= nil
+        end
         if a.classID ~= b.classID then return a.classID < b.classID end
         return (a.specID or 0) < (b.specID or 0)
     end)
@@ -132,10 +176,28 @@ local function instanceName(id)
 end
 
 local function currentInstanceID()
+    if addon.IsForever then
+        if type(IsInInstance) ~= "function" then return nil end
+        local ok, inside = pcall(IsInInstance)
+        if not ok or addon.IsSecret(inside) or not inside then return nil end
+        if type(GetInstanceInfo) ~= "function" then return nil end
+        local name, instanceType, ignored, rawID
+        ok, name, instanceType, ignored, ignored, ignored, ignored, ignored, rawID = pcall(GetInstanceInfo)
+        if not ok then return nil end
+        local mapID
+        if C_Map and type(C_Map.GetBestMapForUnit) == "function" then
+            ok, mapID = pcall(C_Map.GetBestMapForUnit, "player")
+            if not ok or addon.IsSecret(mapID) then mapID = nil end
+        end
+        local item = Catalog.classify(rawID, mapID, instanceType, name)
+        return item and item.id and Catalog.get(item.id) and item.id or nil
+    end
     if not IsInInstance() then return nil end
-    local _, instanceType, _, _, _, _, _, rawInstanceID = GetInstanceInfo()
+    local name, instanceType, _, _, _, _, _, rawInstanceID = GetInstanceInfo()
     local uiMapID = C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player")
-    local item = Catalog.classify(rawInstanceID, uiMapID, instanceType)
+    local instanceName
+    if addon.IsForever then instanceName = name end
+    local item = Catalog.classify(rawInstanceID, uiMapID, instanceType, instanceName)
     return item and item.id and Catalog.get(item.id) and item.id or nil
 end
 
@@ -182,12 +244,35 @@ end
 
 local function specsForClass(classID)
     local result = {}
+    if addon.IsForever or not GetSpecializationInfoForClassID then return result end
     local count = GetNumSpecializationsForClassID and GetNumSpecializationsForClassID(classID) or 0
     for index = 1, count do
         local specID, name = GetSpecializationInfoForClassID(classID, index)
         if specID then result[#result + 1] = { id = specID, name = name } end
     end
     return result
+end
+
+-- Marks a collection where its name stands alone.
+local BY_HAND = "(opens by hand)"
+local ALL_BY_HAND = "(open by hand)" -- the same, after "Collections"
+
+-- The key of the callout list's Collections section, for collapsing it.
+local COLLECTIONS = "collections"
+
+-- The ordinary groups, then those that open by hand, each in group order.
+local function splitGroups(groups)
+    local ordinary, collections = {}, {}
+    for _, group in ipairs(groups) do table.insert(group.manual and collections or ordinary, group) end
+    return ordinary, collections
+end
+
+-- The collections in a menu, under a title that says how they open.
+local function addCollectionEntries(root, collections, add)
+    if #collections == 0 then return end
+    root:CreateDivider()
+    root:CreateTitle("Collections " .. ALL_BY_HAND)
+    for _, group in ipairs(collections) do add(group) end
 end
 
 -- Rebuilding an open menu re-lays it out and makes it jump; open checkbox
@@ -459,6 +544,13 @@ function Editor:group(id)
     end
 end
 
+-- Where a callout without a group goes: never into one opened by hand.
+function Editor:firstGroup()
+    for _, group in ipairs(self:groups()) do
+        if not group.manual then return group end
+    end
+end
+
 -- Messages in one scope, in user order.
 function Editor:scopeMessages(key)
     local result = {}
@@ -524,6 +616,7 @@ end
 -- A category lists the instances of its menu, plus the groups that show in
 -- that kind of content.
 function Editor:groupInCategory(group, category)
+    if group.manual then return false end
     local types = (category == "pvp" and { battleground = true, arena = true })
         or (category:match("^raids:") and { raid = true }) or { dungeon = true, raid = category:match("^legacy:") ~= nil }
     for contentType in pairs(types) do
@@ -638,7 +731,9 @@ function Editor:addInstanceMenu(root, isSelected, setSelected, counts, categorie
         pcall(addon.JournalCatalog.build)
         tree = addon.JournalCatalog.tree
     end
-    if tree and #tree.expansions > 0 then
+    if addon.IsForever then
+        addGroup(root, "Dungeons", addon.ForeverCatalog.tree.dungeons, "dungeons", "All dungeons")
+    elseif tree and #tree.expansions > 0 then
         local season = tree.season
         if #season == 0 then
             season = {}
@@ -688,7 +783,7 @@ function Editor:addInstanceMenu(root, isSelected, setSelected, counts, categorie
     end
 
     -- Battlegrounds and arenas are not in the journal.
-    local pvp = Catalog.pvpLists and Catalog.pvpLists()
+    local pvp = not addon.IsForever and Catalog.pvpLists and Catalog.pvpLists()
     if pvp and #pvp.battlegrounds + #pvp.arenas > 0 then
         local submenu = root:CreateButton("PvP")
         if categories then
@@ -751,18 +846,31 @@ function Editor:setAllCollapsed(collapsed)
     if collapsed then
         for _, message in ipairs(self:store():list()) do self.collapsedGroups[scopeKey(message)] = true end
         for _, group in ipairs(self:groups()) do self.collapsedGroups["group:" .. group.id] = true end
+        self.collapsedGroups[COLLECTIONS] = true
     end
     self.allExpanded = not collapsed
     if self.expandToggleButton then self.expandToggleButton:SetText(collapsed and "Expand all" or "Collapse all") end
     self:renderList()
 end
 
+-- Opens a group or instance in the list, and the section it sits in.
+function Editor:expandScope(key)
+    self.collapsedGroups[key] = nil
+    local group = key:match("^group:") and self:group(key:sub(7))
+    if group and group.manual then self.collapsedGroups[COLLECTIONS] = nil end
+end
+
 function Editor:revealSelected()
     local message = self.selectedID and self:store():get(self.selectedID)
-    if message then self.collapsedGroups[scopeKey(message)] = nil end
+    if message then self:expandScope(scopeKey(message)) end
 end
 
 function Editor:renderList()
+    -- Every change to a group ends here, so its page follows the list.
+    if self.mode == "group" then
+        if not self:group(self.pageGroupID) then return self:showEmpty() end
+        self:refreshGroupPage()
+    end
     local provider = CreateDataProvider()
     local messages = self:visibleMessages()
     local grouped = self:groupedFilter()
@@ -778,36 +886,53 @@ function Editor:renderList()
         byKey[key] = byKey[key] or {}
         byKey[key][#byKey[key] + 1] = message
     end
-    local function addScope(key, label)
+    local function addScope(key, label, nested)
         emitted[key] = true
-        if grouped or key == self.filter or key == "instance:" .. tostring(self.filter) then provider:Insert({ header = label, key = key, count = counts[key] or 0 }) end
+        if grouped or key == self.filter or key == "instance:" .. tostring(self.filter) then
+            provider:Insert({ header = label, key = key, count = counts[key] or 0, nested = nested })
+        end
         if not grouped or not self:isCollapsed(key) then
-            for _, message in ipairs(byKey[key] or {}) do provider:Insert({ message = message }) end
+            for _, message in ipairs(byKey[key] or {}) do provider:Insert({ message = message, nested = nested }) end
         end
     end
     -- Group order is authoritative and includes empty groups.  Instances keep
-    -- their established sort order after all groups.
+    -- their established sort order after the groups, and collections go last.
+    local collections, instances = {}, false
     if grouped or (type(self.filter) == "string" and self.filter:match("^group:")) then
         local searching = trim(self.search:GetText()) ~= ""
         for _, group in ipairs(self:groups()) do
             local key = "group:" .. group.id
             if (grouped or key == self.filter) and (not searching or (counts[key] or 0) > 0)
                 and (not category or self:groupInCategory(group, category)) then
-                addScope(key, group.name)
+                if grouped and group.manual then
+                    emitted[key] = true
+                    collections[#collections + 1] = group
+                else
+                    addScope(key, group.name)
+                end
             end
         end
     end
     -- Groups (the user's own sections) and instances are set apart.
-    if grouped and next(emitted) then provider:Insert({ divider = true }) end
+    if grouped and provider:GetSize() > 0 then provider:Insert({ divider = true }) end
     for _, message in ipairs(messages) do
         local key = scopeKey(message)
         if not emitted[key] then
             -- A single-instance view keeps its header (and its + menu).
-            if grouped or key == "instance:" .. tostring(self.filter) then addScope(key, scopeLabel(message))
+            if grouped or key == "instance:" .. tostring(self.filter) then
+                instances = true
+                addScope(key, scopeLabel(message))
             else
                 for _, item in ipairs(byKey[key] or {}) do provider:Insert({ message = item }) end
                 emitted[key] = true
             end
+        end
+    end
+    if #collections > 0 then
+        if instances then provider:Insert({ divider = true }) end
+        provider:Insert({ section = true, header = "Collections", key = COLLECTIONS, count = #collections })
+        if not self:isCollapsed(COLLECTIONS) then
+            for _, group in ipairs(collections) do addScope("group:" .. group.id, group.name, true) end
         end
     end
     self.scrollBox:SetDataProvider(provider, ScrollBoxConstants.RetainScrollPosition)
@@ -886,6 +1011,7 @@ function Editor:refreshExport()
     local alertStyles = self.exportAlertStyles and alerts and alerts.styles or nil
     if #messages > 0 or layout or alertSettings or alertStyles then
         text, errorMessage = Transfer.export({
+            game = addon.IsForever and "forever" or "retail",
             name = trim(self.exportNameBox:GetText()),
             messages = messages,
             groups = self:groups(),
@@ -932,7 +1058,7 @@ function Editor:toggleExportGroup(key)
 end
 
 function Editor:shareMessages(name, messages)
-    local text, errorMessage = Transfer.export({ name = name, messages = messages, groups = self:groups() })
+    local text, errorMessage = Transfer.export({ name = name, messages = messages, groups = self:groups(), game = addon.IsForever and "forever" or "retail" })
     if not text then
         if addon.Print then addon.Print(errorMessage or "Could not export callouts.") end
         return false
@@ -981,34 +1107,39 @@ local function buildScopeMenu(owner, key)
             local group = key:match("^group:") and Editor:group(key:sub(7))
             if group then
                 root:CreateDivider()
+                if group.manual then
+                    root:CreateButton("Open on panel", function() Editor:openGroupOnPanel(group) end)
+                else
+                    root:CreateCheckbox("Group is on", function() return not group.off end,
+                        function() Editor:setGroupOff(group, not group.off) end)
+                end
                 root:CreateButton("Rename group...", function() Editor:requestRenameGroup(group) end)
                 local showIn = root:CreateButton("Show in")
+                -- The menu stays open to tick several places, but closes when
+                -- the group moves to or from Collections, away from the menu.
+                showIn:CreateCheckbox("Collections " .. ALL_BY_HAND,
+                    function() return group.manual == true end,
+                    function()
+                        Editor:setGroupManual(group, not group.manual)
+                        return MenuResponse.CloseAll
+                    end)
+                showIn:CreateDivider()
                 local function addContentType(typeID)
                     showIn:CreateCheckbox(TYPE_LABELS[typeID],
-                        function() return group.contentTypes[typeID] == true end,
+                        function() return Editor:groupShowsIn(group, typeID) end,
                         function()
-                            local count = 0
-                            for _ in pairs(group.contentTypes) do count = count + 1 end
-                            if group.contentTypes[typeID] and count == 1 then return end
-                            if group.contentTypes[typeID] then
-                                group.contentTypes[typeID] = nil
-                            else
-                                group.contentTypes[typeID] = true
-                            end
-                            -- An "All ..." view lists groups by type.
-                            Editor:renderList()
-                            refreshRuntimeWindow()
+                            local moves = group.manual
+                            Editor:toggleGroupType(group, typeID)
+                            if moves then return MenuResponse.CloseAll end
                         end)
                 end
                 for _, contentType in ipairs(ALL_TYPES) do
                     addContentType(contentType)
                 end
-                local index = 1
-                for candidate, item in ipairs(Editor:groups()) do if item == group then index = candidate; break end end
                 local up = root:CreateButton("Move group up", function() Editor:moveGroup(group, -1) end)
                 local down = root:CreateButton("Move group down", function() Editor:moveGroup(group, 1) end)
-                if up.SetEnabled then up:SetEnabled(index > 1) end
-                if down.SetEnabled then down:SetEnabled(index < #Editor:groups()) end
+                if up.SetEnabled then up:SetEnabled(Editor:groupNeighbor(group, -1) ~= nil) end
+                if down.SetEnabled then down:SetEnabled(Editor:groupNeighbor(group, 1) ~= nil) end
                 local deletable = root:CreateButton("Delete group...", function() Editor:requestDeleteGroup(group) end)
                 if deletable.SetEnabled then deletable:SetEnabled(Editor:groupCalloutCount(group) == 0) end
                 root:CreateDivider()
@@ -1033,6 +1164,9 @@ local function buildRow(row)
     row.labelText:SetPoint("RIGHT", row.tagText, "LEFT", -6, 0)
     row.labelText:SetJustifyH("LEFT")
     row.labelText:SetWordWrap(false)
+    -- A header's count is apart from its name, so a long name can't cut it off.
+    row.countText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    row.countText:SetPoint("LEFT", row.labelText, "RIGHT", 3, 0)
     row.checkBox = row:CreateTexture(nil, "OVERLAY")
     row.checkBox:SetSize(18, 18)
     row.checkBox:SetPoint("LEFT", 6, 0)
@@ -1041,16 +1175,45 @@ local function buildRow(row)
     row.checkMark:SetSize(18, 18)
     row.checkMark:SetPoint("CENTER", row.checkBox, "CENTER")
     row.checkMark:SetTexture("Interface\\Buttons\\UI-CheckBox-Check")
+    -- In export, a header's checkbox selects its callouts and the rest of the
+    -- row folds it. A little larger than the box, to be easy to hit.
+    row.checkHit = CreateFrame("Button", nil, row)
+    row.checkHit:SetPoint("TOPLEFT", row.checkBox, "TOPLEFT", -4, 2)
+    row.checkHit:SetPoint("BOTTOMRIGHT", row.checkBox, "BOTTOMRIGHT", 2, -2)
+    row.checkHit:SetScript("OnClick", function()
+        if row.headerKey and trim(Editor.search:GetText()) == "" then Editor:toggleExportGroup(row.headerKey) end
+    end)
+    row.checkHit:SetScript("OnEnter", function(self)
+        row:LockHighlight()
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText("Select all or none")
+        GameTooltip:Show()
+    end)
+    row.checkHit:SetScript("OnLeave", function() GameTooltip:Hide(); row:UnlockHighlight() end)
     row:SetScript("OnClick", function(self)
         if self.headerKey then
             if trim(Editor.search:GetText()) ~= "" then return end
-            if Editor.mode == "export" then
-                Editor:toggleExportGroup(self.headerKey)
+            if self.headerKey == COLLECTIONS then
+                Editor.collapsedGroups[COLLECTIONS] = not Editor:isCollapsed(COLLECTIONS) or nil
+                Editor:renderList()
+            elseif Editor.mode == "export" then
+                -- The checkbox selects. A block that is always open has nothing
+                -- to fold, so there the whole row does.
+                if Editor:groupedFilter() then
+                    Editor.collapsedGroups[self.headerKey] = not Editor:isCollapsed(self.headerKey) or nil
+                    Editor:renderList()
+                else
+                    Editor:toggleExportGroup(self.headerKey)
+                end
             elseif IsShiftKeyDown() then
                 Editor:shareMessages(self.headerLabel, Editor:exportGroupMessages(self.headerKey))
             elseif Editor:groupedFilter() then
-                Editor.collapsedGroups[self.headerKey] = not Editor:isCollapsed(self.headerKey) or nil
+                local expand = Editor:isCollapsed(self.headerKey)
+                Editor.collapsedGroups[self.headerKey] = not expand or nil
+                if expand then Editor:openGroupPage(self.headerKey) end
                 Editor:renderList()
+            else
+                Editor:openGroupPage(self.headerKey)
             end
         elseif self.message then
             if Editor.mode == "export" then Editor:toggleExportMessage(self.message)
@@ -1059,6 +1222,7 @@ local function buildRow(row)
         end
     end)
     row:SetScript("OnEnter", function(self)
+        if self.headerKey == COLLECTIONS or Editor.mode == "export" then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:SetText("|cff999999Shift-click: link in chat|r")
         GameTooltip:Show()
@@ -1094,7 +1258,7 @@ local function buildRow(row)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         if row.headerKey and row.headerKey:match("^group:") then
             GameTooltip:SetText("Group options")
-            GameTooltip:AddLine("Add a callout or separator, rename, Show in, move or delete", 1, 1, 1, true)
+            GameTooltip:AddLine("Add a callout or separator, turn on or off, rename, Show in, move or delete", 1, 1, 1, true)
         else
             GameTooltip:SetText("Add a callout or a separator here")
         end
@@ -1126,31 +1290,78 @@ local function initDivider(row)
     row.sectionLine:Show()
 end
 
-local function initHeader(row, data)
+-- Shows a header's name and count, shortening only the name to fit between
+-- `left` and whatever takes up `right` pixels at the row's other end.
+local function setHeaderText(row, sign, data, left, right)
+    if row.tagText:GetText() ~= "" then right = right + math.ceil(row.tagText:GetUnboundedStringWidth()) end
+    row.countText:SetText("|cff999999(" .. data.count .. ")|r")
+    row.labelText:SetText("|cff999999" .. sign .. "|r" .. data.header)
+    local room = LIST_WIDTH - left - right - 3 - math.ceil(row.countText:GetUnboundedStringWidth())
+    local width = math.min(math.ceil(row.labelText:GetUnboundedStringWidth()) + 1, room)
+    row.labelText:ClearAllPoints()
+    row.labelText:SetPoint("LEFT", left, 0)
+    row.labelText:SetPoint("RIGHT", row, "LEFT", left + width, 0)
+end
+
+-- The heading above the collections: no gear, and nothing to export itself.
+local function initSection(row, data)
     row:EnableMouse(true)
     row.selectedTexture:Hide()
+    row.iconHover:Hide()
+    row.addButton:Hide()
+    row.sectionLine:Hide()
     row.labelText:SetFontObject("GameFontNormalSmall")
+    row.tagText:SetText(ALL_BY_HAND)
+    row.tagText:ClearAllPoints()
+    row.tagText:SetPoint("RIGHT", -6, 0)
+    setHeaderText(row, Editor:isCollapsed(data.key) and "+ " or "- ", data, 6, 6 + 4)
+end
+
+local NEST = 12 -- how far a collection sits in from the Collections heading
+
+local function initHeader(row, data)
+    row:EnableMouse(true)
+    row.selectedTexture:SetShown(Editor.mode == "group" and data.key == "group:" .. Editor.pageGroupID)
+    local group = data.key:match("^group:") and Editor:group(data.key:sub(7))
+    row.labelText:SetFontObject(group and group.off and "GameFontDisableSmall" or "GameFontNormalSmall")
     -- A single group or instance always shows its callouts.
     local sign = not Editor:groupedFilter() and "" or Editor:isCollapsed(data.key) and "+ " or "- "
     local selected, total = Editor:exportGroupState(data.key)
     local exporting = Editor.mode == "export"
     row.checkBox:SetShown(exporting)
+    row.checkHit:SetShown(exporting)
     row.checkMark:SetShown(exporting and selected > 0)
     if exporting and selected > 0 and selected < total then row.checkMark:SetTexture("Interface\\Buttons\\UI-CheckBox-Check-Disabled") else row.checkMark:SetTexture("Interface\\Buttons\\UI-CheckBox-Check") end
-    row.labelText:ClearAllPoints()
-    row.labelText:SetPoint("LEFT", exporting and 26 or 6, 0)
-    row.labelText:SetText("|cff999999" .. sign .. "|r" .. data.header .. " |cff999999(" .. data.count .. ")|r")
-    row.tagText:SetText("")
+    local inset = data.nested and NEST or 0
+    row.checkBox:SetPoint("LEFT", 6 + inset, 0)
+    -- Seen alone, a collection has no Collections heading to say how it opens.
+    -- The mark sits left of the gear, so a long name shortens before it.
+    row.tagText:SetText(group and (group.off and "(off)" or group.manual and not data.nested and BY_HAND) or "")
+    row.tagText:ClearAllPoints()
+    row.tagText:SetPoint("RIGHT", row.addButton, "LEFT", -4, 0)
     row.iconHover:Hide()
     row.addButton:SetShown(Editor.mode ~= "export")
     local atlas = data.key:match("^group:") and "QuestLog-icon-setting" or "communities-icon-addchannelplus"
     row.addButton:SetNormalAtlas(atlas)
     row.addButton:SetHighlightAtlas(atlas, "ADD")
-    row.labelText:SetPoint("RIGHT", row.addButton, "LEFT", -4, 0)
+    setHeaderText(row, sign, data, (exporting and 26 or 6) + inset, 4 + 16 + 4 + 4) -- the gear and its gaps
+end
+
+-- A callout's icon and label, as a list row shows them.
+local function listLabel(message)
+    local label = addon.RenderSpellTokens and addon.RenderSpellTokens(Core.Markers.render(message.label, 12), 12) or message.label
+    return (addon.ButtonIcon and addon.ButtonIcon(message, 12) or "") .. label
+end
+
+local function labelFont(message)
+    local group = message.scope.kind == "global" and Editor:group(message.scope.group)
+    return (message.enabled == false or group and group.off) and "GameFontDisableSmall" or "GameFontHighlightSmall"
 end
 
 local function initMessage(row, data)
     row.addButton:Hide()
+    row.tagText:ClearAllPoints()
+    row.tagText:SetPoint("RIGHT", -6, 0)
     row.labelText:SetPoint("RIGHT", row.tagText, "LEFT", -6, 0)
     local message = data.message
     local exporting = Editor.mode == "export"
@@ -1158,24 +1369,24 @@ local function initMessage(row, data)
     row.checkMark:SetShown(exporting and Editor.exportSelection[message.id])
     row.checkMark:SetTexture("Interface\\Buttons\\UI-CheckBox-Check")
     row.labelText:ClearAllPoints()
-    row.labelText:SetPoint("LEFT", exporting and 26 or 6, 0)
+    local inset = data.nested and NEST or 0
+    row.checkBox:SetPoint("LEFT", 6 + inset, 0)
+    row.labelText:SetPoint("LEFT", (exporting and 26 or 6) + inset, 0)
     row.labelText:SetPoint("RIGHT", row.tagText, "LEFT", -6, 0)
     if message.kind == "separator" then
         row:EnableMouse(true)
         row.labelText:SetText("")
         row.tagText:SetText("")
         row.iconHover:Hide()
-        row.separatorLine:SetPoint("LEFT", exporting and 42 or 20, 0)
+        row.separatorLine:SetPoint("LEFT", (exporting and 42 or 20) + inset, 0)
         row.separatorLine:Show()
         row.selectedTexture:SetShown(Editor.selectedID == message.id)
         return
     end
     row:EnableMouse(true)
-    row.labelText:SetFontObject(message.enabled == false and "GameFontDisableSmall" or "GameFontHighlightSmall")
+    row.labelText:SetFontObject(labelFont(message))
     local indent = Editor:groupedFilter() and "   " or ""
-    local label = addon.RenderSpellTokens and addon.RenderSpellTokens(Core.Markers.render(message.label, 12), 12) or message.label
-    local icon = addon.ButtonIcon and addon.ButtonIcon(message, 12) or ""
-    row.labelText:SetText(indent .. icon .. label .. (message.enabled == false and " (off)" or ""))
+    row.labelText:SetText(indent .. listLabel(message) .. (message.enabled == false and " (off)" or ""))
     -- Filter icons at the far right: the first two; hover lists them all.
     row.tagText:SetText(addon.FilterIcons and addon.FilterIcons(message, 12, 2) or "")
     row.iconHover:SetShown(row.tagText:GetText() ~= "")
@@ -1186,13 +1397,17 @@ local function initializeRow(row, data)
     if not row.labelText then buildRow(row) end
     row.separatorLine:Hide()
     row.sectionLine:Hide()
+    row.checkHit:Hide()
     row.checkBox:Hide()
     row.checkMark:Hide()
+    row.countText:SetText("")
     row.message = data.message
     row.headerKey = data.header and data.key or nil
     row.headerLabel = data.header
     if data.divider then
         initDivider(row)
+    elseif data.section then
+        initSection(row, data)
     elseif data.header then
         initHeader(row, data)
     else
@@ -1219,7 +1434,7 @@ function Editor:markDirty()
 end
 
 function Editor:defaultForm()
-    local first = self:groups()[1]
+    local first = self:firstGroup()
     local form = { scopeKind = first and "global" or "instance", groupID = first and first.id, instanceID = nil, bosses = {}, me = {}, roles = {}, party = {} }
     local filter = type(self.filter) == "string" and self.filter or tostring(self.filter)
     if filter:match("^group:") then
@@ -1234,14 +1449,17 @@ end
 
 function Editor:formFromMessage(message)
     local filters = message.filters or {}
+    local first = self:firstGroup()
     local form = {
         scopeKind = message.scope.kind,
-        groupID = message.scope.group or (self:groups()[1] and self:groups()[1].id),
+        groupID = message.scope.group or (first and first.id),
         instanceID = message.scope.instanceID,
         bosses = toSet(message.scope.bosses),
         me = {},
         roles = toSet(filters.roles),
         party = {},
+        partyMatch = filters.partyMatch == "all" and "all" or nil,
+        hideInMythicPlus = filters.hideInMythicPlus == true,
     }
     for _, entry in ipairs(filters.me or {}) do
         local key = entryKey(entry)
@@ -1281,10 +1499,11 @@ function Editor:insertSpell(box, spellID)
     if not (spellID and self.form) then return end
     local token = "{spell:" .. spellID .. "}"
     -- The label is capped at MAX_LABEL letters; never insert half a token.
-    if box == self.labelBox and #box:GetText() + #token > MAX_LABEL then return end
+    if box == self.labelBox and #box:GetText() + #token > MAX_LABEL then return false end
     box:SetFocus()
     box:Insert(token)
     self:markDirty()
+    return true
 end
 
 -- The callout's button icon: a texture file ID or path ("" = none).
@@ -1318,6 +1537,8 @@ end
 local function hideIconPicker()
     local picker = addon.IconPicker
     if picker and picker.frame then picker.frame:Hide() end
+    picker = addon.AbilityPicker
+    if picker and picker.frame then picker.frame:Hide() end
 end
 
 function Editor:showForm(mode, message)
@@ -1328,10 +1549,12 @@ function Editor:showForm(mode, message)
     if self.exportPane then self.exportPane:Hide() end
     if self.importPane then self.importPane:Hide() end
     self.separatorPane:Hide()
+    self.groupPane:Hide()
     self.mode = mode
     self:updateSettingsButton()
     self.selectedID = message and message.id or nil
     self.form = message and self:formFromMessage(message) or self:defaultForm()
+    self.lastSpellBox = self.messageBox.EditBox
     setUndoBaseline(self.labelBox, message and message.label or "")
     setUndoBaseline(self.messageBox.EditBox, message and message.body or "")
     -- A focused icon box would otherwise carry its text into this callout.
@@ -1339,6 +1562,7 @@ function Editor:showForm(mode, message)
     self:setIcon(message and message.icon or "", true)
     self.enabledCheck:SetChecked(not message or message.enabled ~= false)
     self.sayCheck:SetChecked(message ~= nil and message.sayOnRightClick == true)
+    self.mythicPlusCheck:SetChecked(self.form.hideInMythicPlus == true)
     self.formFrame:Show()
     self.emptyState:Hide()
     self:revealSelected()
@@ -1355,6 +1579,7 @@ function Editor:showEmpty()
     if self.exportPane then self.exportPane:Hide() end
     if self.importPane then self.importPane:Hide() end
     self.separatorPane:Hide()
+    self.groupPane:Hide()
     self.mode = "empty"
     self:updateSettingsButton()
     self.selectedID = nil
@@ -1372,6 +1597,7 @@ function Editor:showSeparator(message)
     if self.settingsFrame then self.settingsFrame:Hide() end
     if self.exportPane then self.exportPane:Hide() end
     if self.importPane then self.importPane:Hide() end
+    self.groupPane:Hide()
     self.mode = "separator"
     self:updateSettingsButton()
     self.selectedID = message.id
@@ -1382,6 +1608,173 @@ function Editor:showSeparator(message)
     self:setDirty(false)
     self:revealSelected()
     self:renderList()
+end
+
+-- A group's own page: what it holds, where it shows, and its gear menu's options.
+function Editor:showGroup(id)
+    self:showEmpty()
+    self.mode, self.pageGroupID = "group", id
+    self.emptyState:Hide()
+    self.groupPane:Show()
+    self:renderList()
+end
+
+-- A click on a list header: only groups have a page, unsaved edits keep the
+-- form, and the import page lists groups without leaving it.
+function Editor:openGroupPage(key)
+    local id = key:match("^group:(.+)$")
+    if id and not self.dirty and self.mode ~= "import" and self.mode ~= "settings" then self:showGroup(id) end
+end
+
+-- "dungeons, raids and arenas", or nil for a group with no place ticked here:
+-- Forever can hold a group made for content only Retail has.
+function Editor:groupPlaces(group)
+    local places = {}
+    for _, typeID in ipairs(ALL_TYPES) do
+        if self:groupShowsIn(group, typeID) then places[#places + 1] = TYPE_PLACES[typeID] end
+    end
+    local last = table.remove(places)
+    return last and (#places > 0 and table.concat(places, ", ") .. " and " or "") .. last
+end
+
+local function panelHiddenText(report)
+    return "Not showing: " .. (PANEL_HIDDEN[report.hidden] or "the panel is hidden.")
+end
+
+-- Why the panel leaves out a group, or one of its callouts, in words.
+function Editor:notShowing(group, report, reason)
+    if group.manual and (reason == "manual" or reason == "collection") then
+        if report.picked == "test" and addon.window:IsCollectionOpen(group.id) then
+            return "Not showing: test mode is on. This collection opens when you leave it."
+        end
+        return "Not showing: this collection isn't open. Open it here, from the panel title's right-click menu or with /bosun open."
+    elseif reason == "collection" then
+        local open = self:group(report.collection)
+        return ("Not showing: the panel shows the collection %s."):format(open and open.name or "you opened")
+    elseif reason == "group content type" then
+        local where = TYPE_PLACE[report.contentType] or "a place Bosun doesn't know"
+        if report.picked == "test" then
+            where = "test mode is set to " .. where
+        elseif report.picked and report.picked ~= "global" then
+            where = "you picked " .. instanceName(report.picked) .. " for the panel"
+        else
+            where = "you're in " .. where
+        end
+        local places = self:groupPlaces(group)
+        return ("Not showing: %s, and this group %s."):format(where, places and "shows in " .. places or "has no place ticked below")
+    end
+    return "Not showing: " .. (NOT_SHOWING[reason] or "it doesn't match right now.")
+end
+
+-- The page's status line: how many callouts show, or the first reason none do.
+function Editor:groupStatus(group, report)
+    local text
+    if report.shown > 0 then
+        if report.hidden then
+            text = panelHiddenText(report)
+        else
+            text = ("%s: %d of %d callout%s."):format(report.picked == "test" and "Showing in test mode" or "Showing now",
+                report.shown, math.max(report.shown, report.total), report.total == 1 and "" or "s")
+        end
+    else
+        local reason = report.group
+        if not reason then
+            for _, why in pairs(report.reasons) do if why == "waiting" then reason = "waiting" end end
+        end
+        reason = reason or report.total == 0 and "no callouts" or report.off == report.total and "all off"
+            or report.picked == "test" and "test filters" or "filters"
+        text = self:notShowing(group, report, reason)
+        if reason == "waiting" then return text end
+    end
+    return text .. (report.waiting and " Changes show after combat." or "")
+end
+
+-- Why one callout on the page isn't on the panel, or that it is.
+function Editor:calloutStatus(group, message)
+    local report = addon.window:GroupReport(group.id)
+    local reason = report.reasons[message.id]
+    if reason then return self:notShowing(group, report, reason) end
+    return report.hidden and panelHiddenText(report) or "Showing now."
+end
+
+-- What the page says about the panel. The panel calls this on every redraw, so
+-- it does nothing while the page is hidden.
+local PAGE_STATUS_TOP, PAGE_STATUS_ROOM, PAGE_BOTTOM = -26, 36, 30
+function Editor:refreshPanelStatus()
+    local pane = self.groupPane
+    local group = self.mode == "group" and pane and self.frame:IsShown() and self:group(self.pageGroupID)
+    if not group then return end
+    pane.openButton:SetText(addon.window:IsCollectionOpen(group.id) and "Close on panel" or "Open on panel")
+    pane.status:SetText(self:groupStatus(group, addon.window:GroupReport(group.id)))
+    -- Room for two lines, so a new reason rarely moves what is below it.
+    local top = PAGE_STATUS_TOP - math.max(PAGE_STATUS_ROOM, math.ceil(pane.status:GetStringHeight()) + 8)
+    pane.showIn:ClearAllPoints()
+    pane.showIn:SetPoint("TOPLEFT", 0, top)
+    pane.list:SetHeight(FRAME_HEIGHT - 32 - 50 + top - pane.listOffset - PAGE_BOTTOM)
+end
+
+function Editor:refreshGroupPage()
+    local pane, group = self.groupPane, self:group(self.pageGroupID)
+    pane.title:SetText(group.name)
+    pane.title:SetWidth(math.min(math.ceil(pane.title:GetUnboundedStringWidth()) + 1, 300))
+    for _, option in ipairs(pane.options) do option.refresh() end
+    pane.onCheck.refresh()
+    pane.onCheck:SetShown(not group.manual)
+    pane.openButton:SetShown(group.manual == true)
+    local left = group.manual and 122 or 56
+    pane.status:ClearAllPoints()
+    pane.status:SetPoint("TOPLEFT", left, PAGE_STATUS_TOP - 5)
+    pane.status:SetWidth(FORM_WIDTH - left)
+    local count, off = self:groupCalloutCount(group)
+    pane.countCaption:SetText("Callouts: " .. (count == 0 and "none" or count)
+        .. (off == 0 and "" or off == count and ", all off" or ", " .. off .. " off"))
+    pane.upButton:SetEnabled(self:groupNeighbor(group, -1) ~= nil)
+    pane.downButton:SetEnabled(self:groupNeighbor(group, 1) ~= nil)
+    pane.deleteButton:SetEnabled(count == 0)
+    self:refreshPanelStatus() -- first: it sizes the list
+    self:refreshPageList(group)
+end
+
+-- The page's callout list. Another group starts at the top with nothing ticked.
+function Editor:refreshPageList(group)
+    local pane = self.groupPane
+    local sameGroup = pane.listGroupID == group.id
+    pane.listGroupID = group.id
+    local selected, provider = {}, CreateDataProvider()
+    for _, message in ipairs(self:scopeMessages("group:" .. group.id)) do
+        if sameGroup and message.kind ~= "separator" then selected[message.id] = self.pageSelection[message.id] end
+        provider:Insert({ message = message })
+    end
+    self.pageSelection = selected
+    pane.list:SetDataProvider(provider, sameGroup and ScrollBoxConstants.RetainScrollPosition or nil)
+    self:refreshPageActions()
+end
+
+-- The ticked callouts, in list order, and how many could be ticked.
+function Editor:selectedCallouts()
+    local result, total = {}, 0
+    for _, message in ipairs(self:scopeMessages("group:" .. self.pageGroupID)) do
+        if message.kind ~= "separator" then
+            total = total + 1
+            if self.pageSelection[message.id] then result[#result + 1] = message end
+        end
+    end
+    return result, total
+end
+
+function Editor:refreshPageActions()
+    local pane, selected, total = self.groupPane, self:selectedCallouts()
+    pane.selectAll:SetChecked(total > 0 and #selected == total)
+    pane.selectAll:SetEnabled(total > 0)
+    for _, button in ipairs(pane.actions) do button:SetEnabled(#selected > 0) end
+end
+
+function Editor:selectAllCallouts(selected)
+    self.pageSelection = {}
+    if selected then
+        for _, message in ipairs(self:scopeMessages("group:" .. self.pageGroupID)) do self.pageSelection[message.id] = true end
+    end
+    self:refreshPageList(self:group(self.pageGroupID))
 end
 
 -- Insert a separator into a group: right after the selected entry when it
@@ -1405,7 +1798,7 @@ function Editor:addSeparator(key)
         end
         local saved = self:store():create({ kind = "separator", scope = scope, order = position })
         if saved then
-            self.collapsedGroups[key] = nil
+            self:expandScope(key)
             self:showSeparator(saved)
             refreshRuntimeWindow()
         end
@@ -1435,7 +1828,7 @@ function Editor:refreshForm()
     end
     -- A raid the journal knows can limit a callout to some of its bosses;
     -- a callout already limited always shows its list, so it can be cleared.
-    local bosses = isGlobal and {} or self:bossChoices(form)
+    local bosses = (addon.IsForever or isGlobal) and {} or self:bossChoices(form)
     self.bossDropdown:SetShown(#bosses > 0)
     if #bosses > 0 then
         regenerate(self.bossDropdown)
@@ -1492,6 +1885,8 @@ function Editor:describeEntries(set)
                 local label = dispel.label:sub(1, 1):lower() .. dispel.label:sub(2)
                 parts[#parts + 1] = entry.state == "none" and ("no " .. label) or label
             end
+        elseif entry.dps then
+            parts[#parts + 1] = entry.state .. " " .. entry.dps .. " DPS"
         elseif entry.classID then
             for _, class in ipairs(classes()) do
                 if class.id == entry.classID then
@@ -1520,6 +1915,8 @@ end
 function Editor:refreshAudience()
     local me, roles = self:describeEntries(self.form.me), self:roleNames()
     local usesClass, usesRole = next(self.form.me) ~= nil, next(self.form.roles) ~= nil
+    local group = self.form.scopeKind == "global" and self:group(self.form.groupID)
+    local byHand = group and group.manual
     regenerate(self.classSpecDropdown)
     regenerate(self.roleDropdown)
     self.classSpecDropdown:OverrideText(#me > 0 and (#me .. " selected") or "Any class / spec")
@@ -1529,6 +1926,8 @@ function Editor:refreshAudience()
     self.roleDropdown:SetEnabled(not usesClass)
     if usesClass and usesRole then
         self.audienceSummary:SetText("|cffff7f3fThis older callout needs a role and a class. Clear with X to edit.|r")
+    elseif byHand then
+        self.audienceSummary:SetText("Opens by hand: shown whatever my class or role")
     elseif usesClass then
         self.audienceSummary:SetText("Shown when I am: " .. table.concat(me, " or "))
     elseif usesRole then
@@ -1540,8 +1939,13 @@ function Editor:refreshAudience()
     local party = self:describeEntries(self.form.party)
     regenerate(self.partyDropdown)
     self.partyDropdown:OverrideText(#party > 0 and (#party .. " selected") or "Anyone")
-    if #party > 0 then
-        self.partySummary:SetText("Shown when another group member is: " .. table.concat(party, " or "))
+    regenerate(self.partyMatchDropdown)
+    self.partyMatchDropdown:OverrideText(self.form.partyMatch == "all" and "All of these" or "Any of these")
+    self.partyMatchDropdown:SetEnabled(#party >= 2)
+    if byHand then
+        self.partySummary:SetText("Opens by hand: shown with any group")
+    elseif #party > 0 then
+        self.partySummary:SetText("Shown when my group has: " .. table.concat(party, self.form.partyMatch == "all" and " and " or " or "))
     else
         self.partySummary:SetText("Shown with any group")
     end
@@ -1653,7 +2057,42 @@ function Editor:validate()
     else
         self.prefixNote:SetText("")
     end
+    self:layoutStatus()
     return valid ~= nil
+end
+
+-- The band between the message box and "Show in" holds the error line, the
+-- removed-prefix note and the preview. A wrapped error or note pushes what
+-- follows down, and the preview keeps only the rows that still fit, so
+-- "Show in" and everything below it never move.
+local STATUS_TOP, SCOPE_TOP = -207, -340
+local ERROR_ROOM, PREFIX_ROOM = 15, 19
+
+function Editor:layoutStatus()
+    local form = self.formFrame
+    if not form then return end
+    local function textHeight(region)
+        if (region:GetText() or "") == "" then return 0 end
+        return math.ceil(region:GetStringHeight() or 0)
+    end
+    local y = STATUS_TOP
+    self.errorText:ClearAllPoints()
+    self.errorText:SetPoint("TOPLEFT", form, "TOPLEFT", 0, y)
+    y = y - math.max(ERROR_ROOM, textHeight(self.errorText) + 3)
+    self.prefixNote:ClearAllPoints()
+    self.prefixNote:SetPoint("TOPLEFT", form, "TOPLEFT", 0, y)
+    y = y - math.max(PREFIX_ROOM, textHeight(self.prefixNote) + 7)
+    self.previewCaption:ClearAllPoints()
+    self.previewCaption:SetPoint("TOPLEFT", form, "TOPLEFT", 0, y)
+    self.substitutionHint:ClearAllPoints()
+    self.substitutionHint:SetPoint("TOPRIGHT", form, "TOPRIGHT", 0, y - 2)
+    y = y - 18
+    self.preview:ClearAllPoints()
+    self.preview:SetPoint("TOPLEFT", form, "TOPLEFT", 0, y)
+    local _, size = self.preview:GetFont()
+    local row = math.ceil((tonumber(size) or 12) * 1.15) + 3
+    self.previewRows = math.max(1, math.floor((y - (SCOPE_TOP + 4)) / row))
+    self.preview:SetMaxLines(self.previewRows)
 end
 
 function Editor:isValid()
@@ -1685,8 +2124,73 @@ function Editor:collect()
         icon = self.iconValue or "",
         scope = scope,
         -- classes/specs are the pre-entry format; empty lists replace any old values.
-        filters = { me = partyEntries(form.me), roles = toList(form.roles), party = partyEntries(form.party), classes = {}, specs = {} },
+        filters = { me = partyEntries(form.me), roles = toList(form.roles), party = partyEntries(form.party), partyMatch = form.partyMatch == "all" and "all" or nil, classes = {}, specs = {},
+            hideInMythicPlus = (addon.IsForever and form.hideInMythicPlus or not addon.IsForever and self.mythicPlusCheck:GetChecked()) and true or nil },
     }
+end
+
+-- Changes made to several callouts at once. One the store refuses (a damaged
+-- message) is named and left as it was.
+local function reportRefused(message, err)
+    addon.Print(message.label .. ": " .. (ERROR_TEXT[err] or err))
+end
+
+function Editor:setCalloutsOn(messages, on)
+    for _, message in ipairs(messages) do
+        local saved, err = self:store():update(message.id, { enabled = on })
+        if not saved then reportRefused(message, err) end
+    end
+    self:renderList()
+    refreshRuntimeWindow()
+end
+
+-- What a copy of a callout keeps; the store gives it a new ID and uid.
+local function calloutCopy(original)
+    return {
+        label = original.label,
+        sayOnRightClick = original.sayOnRightClick,
+        icon = original.icon,
+        body = original.body,
+        enabled = original.enabled,
+        filters = original.filters,
+    }
+end
+
+-- To the end of another group or instance, in the same order. The scope is
+-- new, so what belonged to the old one (its bosses) stays behind.
+function Editor:sendCallouts(messages, scope, copy)
+    local order, done = self:nextOrder(scopeKey({ scope = scope })), 0
+    for _, message in ipairs(messages) do
+        local saved, err
+        if copy then
+            local record = calloutCopy(message)
+            record.scope, record.order = scope, order
+            saved, err = self:store():create(record)
+        else
+            saved, err = self:store():update(message.id, { scope = scope, order = order })
+        end
+        if saved then order, done = order + 1, done + 1 else reportRefused(message, err) end
+    end
+    -- A copy changes nothing on the page, so say it was made.
+    if copy and done > 0 then
+        addon.Print(("Copied %d callout%s to %s."):format(done, done == 1 and "" or "s", scopeLabel({ scope = scope })))
+    end
+    self:renderList()
+    refreshRuntimeWindow()
+end
+
+function Editor:deleteCallouts(ids)
+    for _, id in ipairs(ids) do
+        local message = self:store():get(id)
+        if message and id == self.selectedID then
+            self:finishDelete(id) -- opened in the form while the question was up
+        elseif message then
+            self:store():delete(id)
+            if addon.ActionBar then addon.ActionBar.ForgetCallout(message.uid) end
+        end
+    end
+    self:renderList()
+    refreshRuntimeWindow()
 end
 
 -- Returns true when the form was saved.
@@ -1766,6 +2270,20 @@ function Editor:requestLoad(message)
     self:guard(function() self:showForm("edit", self:store():get(message.id)) end)
 end
 
+-- Opens a callout in the form and makes sure the list shows it, too.
+function Editor:openCallout(message)
+    self:guard(function()
+        -- A search that would hide the callout is cleared.
+        local query = trim(self.search:GetText()):lower()
+        local text = (tostring(message.label) .. "\n" .. tostring(message.body)):lower()
+        if query ~= "" and not text:find(query, 1, true) then self.search:SetText("") end
+        if not self:inFilter(message) then
+            self:setFilter(message.scope.kind == "global" and scopeKey(message) or message.scope.instanceID)
+        end
+        self:showForm("edit", self:store():get(message.id))
+    end)
+end
+
 -- scopeKey (optional): "group:<id>" or "instance:<id>" to start in that group.
 -- "<label> (copy)" within the label limit: whole characters, and never half
 -- of a {spell:ID} or {marker} token.
@@ -1812,16 +2330,8 @@ function Editor:duplicate()
         for index = #list, originalOrder + 1, -1 do
             self:store():update(list[index].id, { order = index + 1 })
         end
-        local copy = {
-            label = copyLabel(original.label),
-            sayOnRightClick = original.sayOnRightClick,
-            icon = original.icon,
-            body = original.body,
-            enabled = original.enabled,
-            scope = original.scope,
-            filters = original.filters,
-            order = originalOrder + 1,
-        }
+        local copy = calloutCopy(original)
+        copy.label, copy.scope, copy.order = copyLabel(original.label), original.scope, originalOrder + 1
         local saved = self:store():create(copy)
         if saved then
             self:showForm("edit", saved)
@@ -1926,28 +2436,86 @@ function Editor:requestRenameGroup(group)
     StaticPopup_Show("BOSUN_EDITOR_GROUP_NAME", "Rename group", nil, { groupID = group.id, name = group.name })
 end
 
-function Editor:moveGroup(group, delta)
+-- The positions of a group and of the one listed above (-1) or below (1) it.
+-- Collections are listed apart, so each kind only moves among its own.
+function Editor:groupNeighbor(group, delta)
     local groups = self:groups()
     local index
     for candidate, item in ipairs(groups) do
         if item == group then index = candidate end
     end
-    if not index then return end
-    local other = groups[index + delta]
+    local other = index and index + delta
+    while other and groups[other] and (groups[other].manual == true) ~= (group.manual == true) do other = other + delta end
+    if other and groups[other] then return other, index end
+end
+
+function Editor:moveGroup(group, delta)
+    local groups = self:groups()
+    local other, index = self:groupNeighbor(group, delta)
     if not other then return end
-    groups[index], groups[index + delta] = other, group
+    groups[index], groups[other] = groups[other], group
     for position, item in ipairs(groups) do item.order = position - 1 end
     self:renderList()
     refreshRuntimeWindow()
 end
 
--- Callouts in a group, not counting its separators.
-function Editor:groupCalloutCount(group)
-    local count = 0
-    for _, message in ipairs(self:scopeMessages("group:" .. group.id)) do
-        if message.kind ~= "separator" then count = count + 1 end
+-- Whether a content type is ticked. By hand and the content types exclude
+-- each other: a collection shows no type ticked, and ticking one makes it
+-- ordinary again.
+function Editor:groupShowsIn(group, typeID)
+    return not group.manual and group.contentTypes[typeID] == true
+end
+
+-- Turning it off brings back the types it had, as a group needs one.
+function Editor:setGroupManual(group, manual)
+    group.manual = manual or nil
+    if manual then group.off = nil end
+    if not manual then addon.window:CloseCollection(group.id) end
+    -- The group moves to or from Collections: keep it in view.
+    if manual then self.collapsedGroups[COLLECTIONS] = nil end
+    self:renderList()
+    if self.form then self:refreshForm() end
+    refreshRuntimeWindow()
+end
+
+-- Off, a group's callouts act as if each were off, and keep their own setting.
+function Editor:setGroupOff(group, off)
+    group.off = off and not group.manual or nil
+    self:renderList()
+    refreshRuntimeWindow()
+end
+
+function Editor:toggleGroupType(group, typeID)
+    if group.manual then
+        group.contentTypes = { [typeID] = true }
+        self:setGroupManual(group, false)
+        return
     end
-    return count
+    local count = 0
+    for _ in pairs(group.contentTypes) do count = count + 1 end
+    if group.contentTypes[typeID] and count == 1 then return end
+    group.contentTypes[typeID] = not group.contentTypes[typeID] or nil
+    -- An "All ..." view lists groups by type.
+    self:renderList()
+    refreshRuntimeWindow()
+end
+
+function Editor:openGroupOnPanel(group)
+    -- The gear menu stays open while Show in is changed.
+    if group.manual then addon.window:SetManualScope("collection:" .. group.id) end
+end
+
+-- Callouts in a group and how many of them are off (all, when the group is),
+-- not counting separators.
+function Editor:groupCalloutCount(group)
+    local count, off = 0, 0
+    for _, message in ipairs(self:scopeMessages("group:" .. group.id)) do
+        if message.kind ~= "separator" then
+            count = count + 1
+            if group.off or message.enabled == false then off = off + 1 end
+        end
+    end
+    return count, off
 end
 
 function Editor:requestDeleteGroup(group)
@@ -1967,6 +2535,7 @@ function Editor:deleteGroup(group)
         end
     end
     for index, candidate in ipairs(groups) do candidate.order = index - 1 end
+    addon.window:CloseCollection(group.id)
     if self.filter == "group:" .. group.id then
         self:setFilter("all")
     else
@@ -1979,7 +2548,7 @@ function Editor:deleteGroup(group)
             self.form = self:formFromMessage(message)
         else
             -- An unsaved callout moves to the first remaining group.
-            local first = groups[1]
+            local first = self:firstGroup()
             self.form.scopeKind = first and "global" or "instance"
             self.form.groupID = first and first.id
         end
@@ -2018,6 +2587,16 @@ StaticPopupDialogs.BOSUN_EDITOR_DELETE = {
     button1 = DELETE,
     button2 = CANCEL,
     OnAccept = function(_, data) Editor:finishDelete(data.id) end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+}
+
+StaticPopupDialogs.BOSUN_EDITOR_DELETE_SELECTED = {
+    text = "Delete %s?",
+    button1 = DELETE,
+    button2 = CANCEL,
+    OnAccept = function(_, data) Editor:deleteCallouts(data.ids) end,
     timeout = 0,
     whileDead = true,
     hideOnEscape = true,
@@ -2200,13 +2779,15 @@ local function buildBrowsePane(frame)
             Editor:setFilter(value)
         end
         root:CreateRadio("All callouts", isSelected, setSelected, "all")
-        for _, group in ipairs(Editor:groups()) do
-            root:CreateRadio(group.name, isSelected, setSelected, "group:" .. group.id)
-        end
+        local ordinary, collections = splitGroups(Editor:groups())
+        local function addGroup(group) root:CreateRadio(group.name, isSelected, setSelected, "group:" .. group.id) end
+        for _, group in ipairs(ordinary) do addGroup(group) end
         local here = currentInstanceID()
         if here then root:CreateRadio("This instance: " .. instanceName(here), isSelected, setSelected, here) end
         root:CreateDivider()
         Editor:addInstanceMenu(root, isSelected, setSelected, Editor:instanceCounts(), true)
+        addCollectionEntries(root, collections, addGroup)
+        root:CreateDivider()
         root:CreateButton("New group...", function() Editor:requestGroup() end)
     end)
     Editor.filterDropdown:SetPoint("TOPLEFT", 16, -60)
@@ -2285,6 +2866,14 @@ local function buildMessageSection(form)
     local caption = makeCaption(form, "Message")
     caption:SetPoint("TOPLEFT", 0, -80)
 
+    Editor.abilityButton = makeButton(form, "Insert ability…", 110)
+    Editor.abilityButton:SetPoint("TOPLEFT", 67, -77)
+    Editor.abilityButton:SetScript("OnClick", function() addon.OpenAbilityPicker(Editor, Editor.frame) end)
+    Editor.spellIndexNote = makeNote(form, "GameFontDisableSmall")
+    Editor.spellIndexNote:SetPoint("LEFT", Editor.abilityButton, "RIGHT", 5, 0)
+    Editor.spellIndexNote:SetWordWrap(false)
+    Editor.spellIndexNote:SetJustifyH("LEFT")
+
     -- Marker bar, right-aligned on the caption line.
     local previous
     for index = #MARKERS, 1, -1 do
@@ -2302,12 +2891,15 @@ local function buildMessageSection(form)
         withTooltip(button, "Insert {" .. marker.token .. "}")
         previous = button
     end
+    -- The progress note ends before the marker bar, however wide the font.
+    Editor.spellIndexNote:SetPoint("RIGHT", previous, "LEFT", -6, 0)
 
     Editor.messageBox = CreateFrame("ScrollFrame", nil, form, "InputScrollFrameTemplate")
     Editor.messageBox:SetPoint("TOPLEFT", 6, -104)
     Editor.messageBox:SetSize(FORM_WIDTH - 12, 80)
     Editor.messageBox.EditBox:SetWidth(FORM_WIDTH - 30)
     Editor.messageBox.EditBox:SetFontObject("ChatFontNormal")
+    Editor.messageBox.EditBox:HookScript("OnEditFocusGained", function(box) Editor.lastSpellBox = box end)
     if Editor.messageBox.CharCount then Editor.messageBox.CharCount:Hide() end
     -- Hook, not replace: the template's handler keeps the box scrolled to the cursor.
     Editor.messageBox.EditBox:HookScript("OnTextChanged", function(_, userInput)
@@ -2319,7 +2911,10 @@ local function buildMessageSection(form)
 
     local spellHint = makeNote(form, "GameFontDisableSmall")
     spellHint:SetPoint("TOPRIGHT", form, "TOPRIGHT", 0, -192)
-    spellHint:SetText("Shift-click or drag a spell to link it")
+    spellHint:SetText("Shift-click or drag to link a spell")
+    spellHint:SetJustifyH("RIGHT")
+    spellHint:SetWordWrap(false)
+    Editor.spellHint = spellHint
     Editor.messageBox.EditBox:SetScript("OnReceiveDrag", function(self)
         local kind, id = cursorSpellOrItem()
         if kind == "spell" then ClearCursor(); Editor:insertSpell(self, id) end
@@ -2335,6 +2930,8 @@ local function buildMessageSection(form)
 
     Editor.counter = makeNote(form, "GameFontDisableSmall")
     Editor.counter:SetPoint("TOPLEFT", 0, -192)
+    -- The hint gets the room the count leaves, so the two never overlap.
+    spellHint:SetPoint("TOPLEFT", Editor.counter, "TOPRIGHT", 12, 0)
     Editor.errorText = makeNote(form)
     Editor.errorText:SetPoint("TOPLEFT", 0, -207)
     Editor.errorText:SetWidth(FORM_WIDTH)
@@ -2345,6 +2942,7 @@ local function buildMessageSection(form)
 
     local previewCaption = makeCaption(form, "Preview")
     previewCaption:SetPoint("TOPLEFT", 0, -241)
+    Editor.previewCaption = previewCaption
     -- The game fills these in from the current target, focus or mouseover when sending.
     Editor.substitutionHint = makeNote(form, "GameFontDisableSmall")
     Editor.substitutionHint:SetPoint("TOPRIGHT", form, "TOPRIGHT", 0, -243)
@@ -2357,7 +2955,7 @@ end
 
 local function buildScopeSection(form)
     local caption = makeCaption(form, "Show in")
-    caption:SetPoint("TOPLEFT", 0, -340)
+    caption:SetPoint("TOPLEFT", 0, SCOPE_TOP)
     Editor.showInCaption = caption
 
     Editor.globalRadio = makeRadio(form, "Group")
@@ -2366,7 +2964,7 @@ local function buildScopeSection(form)
         Editor.form.scopeKind = "global"
         -- No group chosen yet (or it was deleted): start with the first one.
         if not (Editor.form.groupID and Editor:group(Editor.form.groupID)) then
-            local first = Editor:groups()[1]
+            local first = Editor:firstGroup() or Editor:groups()[1]
             Editor.form.groupID = first and first.id
         end
         Editor:refreshForm()
@@ -2418,7 +3016,8 @@ local function buildScopeSection(form)
     withTooltip(Editor.bossDropdown, "Show this callout only while one of these bosses may be next: "
         .. "Bosun narrows that by map floor, room and kills between pulls, and shows all when unsure.")
     Editor.groupDropdown = makeDropdown(form, 300, function(_, root)
-        for _, group in ipairs(Editor:groups()) do
+        local ordinary, collections = splitGroups(Editor:groups())
+        local function addGroup(group)
             root:CreateRadio(group.name,
                 function(id) return Editor.form and Editor.form.groupID == id end,
                 function(id)
@@ -2428,6 +3027,8 @@ local function buildScopeSection(form)
                 end,
                 group.id)
         end
+        for _, group in ipairs(ordinary) do addGroup(group) end
+        addCollectionEntries(root, collections, addGroup)
         root:CreateDivider()
         root:CreateButton("New group...", function() Editor:requestGroup(true) end)
     end)
@@ -2613,16 +3214,38 @@ local function addClassSpecMenu(root, set, forPlayer)
         submenu:CreateCheckbox(forPlayer and "I can" or "Someone can", isSelected, toggle, partyKey(nil, nil, nil, nil, "any", dispel.id))
         submenu:CreateCheckbox(forPlayer and "I can't" or "No one can", isSelected, toggle, partyKey(nil, nil, nil, nil, "none", dispel.id))
     end
+    if not forPlayer then
+        local makeup = root:CreateButton("Group makeup")
+        for _, choice in ipairs({
+            { "Any caster DPS", "caster", "any" }, { "Only caster DPS", "caster", "only" },
+            { "Any melee DPS", "melee", "any" }, { "Only melee DPS", "melee", "only" },
+        }) do
+            local checkbox = makeup:CreateCheckbox(choice[1], isSelected, toggle, partyKey(nil, nil, nil, nil, choice[3], nil, choice[2]))
+            if checkbox and type(checkbox.SetTooltip) == "function" then
+                checkbox:SetTooltip(function(tooltip)
+                    renderTooltip(tooltip, {
+                        title = choice[1],
+                        description = "Caster means ranged DPS, including hunters except Survival. Tanks and healers do not count; you count when you are DPS.",
+                        footer = '"Only" needs every member\'s role and spec to be known. Specs are read by inspecting players out of combat.',
+                    })
+                end)
+            end
+        end
+    end
     root:CreateDivider()
     -- Classes sit in their own submenu so the special selectors stay short.
-    local classMenu = root:CreateButton("Class/spec")
+    local classMenu = root:CreateButton(addon.IsForever and "Class" or "Class/spec")
     for _, class in ipairs(classes()) do
-        local submenu = classMenu:CreateButton(class.name)
-        submenu:CreateCheckbox("Any " .. class.name, isSelected, toggle, partyKey(class.id, nil))
-        local specs = specsForClass(class.id)
-        if #specs > 0 then submenu:CreateDivider() end
-        for _, spec in ipairs(specs) do
-            submenu:CreateCheckbox(spec.name .. " " .. class.name, isSelected, toggle, partyKey(class.id, spec.id))
+        if addon.IsForever then
+            classMenu:CreateCheckbox(class.name, isSelected, toggle, partyKey(class.id, nil))
+        else
+            local submenu = classMenu:CreateButton(class.name)
+            submenu:CreateCheckbox("Any " .. class.name, isSelected, toggle, partyKey(class.id, nil))
+            local specs = specsForClass(class.id)
+            if #specs > 0 then submenu:CreateDivider() end
+            for _, spec in ipairs(specs) do
+                submenu:CreateCheckbox(spec.name .. " " .. class.name, isSelected, toggle, partyKey(class.id, spec.id))
+            end
         end
     end
 end
@@ -2664,10 +3287,16 @@ local function buildAudienceSection(form)
     Editor.audienceSummary = makeNote(form, "GameFontDisableSmall")
     Editor.audienceSummary:SetPoint("TOPLEFT", 0, -474)
     Editor.audienceSummary:SetWidth(FORM_WIDTH)
+    Editor.audienceSummary:SetMaxLines(3)
+    Editor.audienceSummaryTooltip = CreateFrame("Button", nil, form)
+    Editor.audienceSummaryTooltip:SetPoint("TOPLEFT", Editor.audienceSummary, "TOPLEFT")
+    Editor.audienceSummaryTooltip:SetPoint("BOTTOMRIGHT", Editor.audienceSummary, "BOTTOMRIGHT")
+    withTooltip(Editor.audienceSummaryTooltip, function() return Editor.audienceSummary:GetText() end)
 
     -- Other group members.
     local partyCaption = makeCaption(form, "When my group has…")
-    partyCaption:SetPoint("TOPLEFT", 0, -500)
+    -- Below the audience summary, however many lines it wraps to.
+    partyCaption:SetPoint("TOPLEFT", Editor.audienceSummary, "BOTTOMLEFT", 0, -12)
     Editor.partyCaption = partyCaption
     Editor.clearParty = makeClearButton(form, "Clear: any group", function() Editor:clearPartyFilter() end)
     Editor.clearParty:SetPoint("LEFT", partyCaption, "RIGHT", 4, 0)
@@ -2675,10 +3304,25 @@ local function buildAudienceSection(form)
     Editor.partyDropdown = makeDropdown(form, 310, function(_, root)
         if Editor.form then addClassSpecMenu(root, Editor.form.party, false) end
     end)
-    Editor.partyDropdown:SetPoint("TOPLEFT", 0, -518)
+    Editor.partyDropdown:SetPoint("TOPLEFT", partyCaption, "BOTTOMLEFT", 0, -6)
+
+    Editor.partyMatchDropdown = makeDropdown(form, 150, function(_, root)
+        root:CreateRadio("Any of these", function() return Editor.form and Editor.form.partyMatch ~= "all" end, function()
+            Editor.form.partyMatch = nil
+            Editor:refreshAudience()
+            Editor:markDirty()
+        end)
+        root:CreateRadio("All of these", function() return Editor.form and Editor.form.partyMatch == "all" end, function()
+            Editor.form.partyMatch = "all"
+            Editor:refreshAudience()
+            Editor:markDirty()
+        end)
+    end)
+    Editor.partyMatchDropdown:SetPoint("LEFT", Editor.partyDropdown, "RIGHT", 10, 0)
+    withTooltip(Editor.partyMatchDropdown, "Any of these: shown when at least one matches. All of these: shown only when every one matches.")
 
     Editor.partySummary = makeNote(form, "GameFontDisableSmall")
-    Editor.partySummary:SetPoint("TOPLEFT", 0, -544)
+    Editor.partySummary:SetPoint("TOPLEFT", Editor.partyDropdown, "BOTTOMLEFT", 0, -4)
     Editor.partySummary:SetWidth(FORM_WIDTH)
     Editor.partySummary:SetWordWrap(false)
     Editor.partySummary:SetMaxLines(1)
@@ -2764,7 +3408,7 @@ function Editor:refreshSettings()
     local name = tostring(window and window.layout and window.layout.name or "?")
     self.layoutNote:SetText("These settings belong to the layout |cffffffff" .. name .. "|r (General tab).")
     local spec = window and window.CurrentSpecName and window:CurrentSpecName()
-    local perSpec = window and window.profile.perSpec
+    local perSpec = not addon.IsForever and window and window.profile.perSpec
     self.placeGeneralRows(perSpec)
     self.layoutHelp:SetText((perSpec and ("Switching spec switches to that spec's layout. The active layout is " .. (spec and ("your " .. spec .. " one") or "shown above") .. ". ")
         or "This character uses the layout above for every spec. ")
@@ -2789,13 +3433,14 @@ function Editor:showSettings()
     self:guard(function()
         hideIconPicker()
         -- Remember what was open so leaving settings returns to it.
-        self.beforeSettings = { mode = self.mode, selectedID = self.selectedID }
+        self.beforeSettings = { mode = self.mode, selectedID = self.selectedID, groupID = self.pageGroupID }
         self.mode = "settings"
         self.selectedID = nil
         self.form = nil
         self.formFrame:Hide()
         self.emptyState:Hide()
         self.separatorPane:Hide()
+        self.groupPane:Hide()
         if self.exportPane then self.exportPane:Hide() end
         if self.importPane then self.importPane:Hide() end
         self.settingsFrame:Show()
@@ -2811,7 +3456,7 @@ end
 function Editor:showExport()
     self:guard(function()
         hideIconPicker()
-        self.beforeSpecialView = self.beforeSpecialView or { mode = self.mode, selectedID = self.selectedID }
+        self.beforeSpecialView = self.beforeSpecialView or { mode = self.mode, selectedID = self.selectedID, groupID = self.pageGroupID }
         self.exportSelection = {}
         if self.selectedID then self.exportSelection[self.selectedID] = true end
         self.exportLayoutID = nil
@@ -2823,6 +3468,7 @@ function Editor:showExport()
         self.formFrame:Hide()
         self.emptyState:Hide()
         self.separatorPane:Hide()
+        self.groupPane:Hide()
         self.settingsFrame:Hide()
         self:setBrowsePaneShown(true)
         self.importPane:Hide()
@@ -2837,13 +3483,14 @@ end
 function Editor:showImport(onShown, onCancel)
     self:guard(function()
         hideIconPicker()
-        self.beforeSpecialView = self.beforeSpecialView or { mode = self.mode, selectedID = self.selectedID }
+        self.beforeSpecialView = self.beforeSpecialView or { mode = self.mode, selectedID = self.selectedID, groupID = self.pageGroupID }
         self.mode = "import"
         self.selectedID = nil
         self.form = nil
         self.formFrame:Hide()
         self.emptyState:Hide()
         self.separatorPane:Hide()
+        self.groupPane:Hide()
         self.settingsFrame:Hide()
         self:setBrowsePaneShown(true)
         self.exportPane:Hide()
@@ -2881,6 +3528,8 @@ function Editor:hideSpecialView()
             self:showForm("edit", message)
         elseif before.mode == "new" then
             self:showForm("new")
+        elseif before.mode == "group" then
+            self:showGroup(before.groupID)
         else
             self:showEmpty()
         end
@@ -2899,6 +3548,8 @@ function Editor:hideSettings()
         self:showForm("edit", message)
     elseif before.mode == "new" then
         self:showForm("new")
+    elseif before.mode == "group" then
+        self:showGroup(before.groupID)
     else
         self:showEmpty()
     end
@@ -2946,8 +3597,8 @@ local function importGroup(item)
     local groupID = scope and scope.group
     local group = groupID and Editor:group(groupID)
     local created = groupID and Editor.importPlan and Editor.importPlan.groupCreates and Editor.importPlan.groupCreates[groupID]
-    if group then return "group:" .. group.id, previewText(group.name) end
-    if created then return "group:" .. groupID, previewText(created.name) end
+    if group then return "group:" .. group.id, previewText(group.name) .. (group.manual and " " .. BY_HAND or "") end
+    if created then return "group:" .. groupID, previewText(created.name) .. (created.manual and " " .. BY_HAND or "") end
     return "group:missing", previewText("Missing group")
 end
 
@@ -3189,6 +3840,8 @@ function Editor:decodeImport(text)
         self.importPlan = nil
         self.importError:SetText(planError)
         self.importError:Show()
+        self.importPreviewTitle:Hide()
+        self.importPreviewSummary:Hide()
         self:refreshImport()
         return
     end
@@ -3237,13 +3890,11 @@ function Editor:applyImport()
     BosunDB.groups = result.groups
     window.db.layouts = result.layouts
     BosunDB.layouts = result.layouts
-    if result.alerts then
-        BosunDB.alerts = result.alerts
-        if addon.Alerts and addon.Alerts.ApplySettings then addon.Alerts.ApplySettings() end
-    end
-    if addon.JournalCatalog and addon.JournalCatalog.migrateScopes then addon.JournalCatalog.migrateScopes(window.store.messages) end
     local activeID = window.layout and window.layout.id
     if activeID and result.layouts[activeID] then window.layout = result.layouts[activeID] end
+    if result.alerts then Core.Layouts.alertsOwner(BosunDB, window.layout).alerts = result.alerts end
+    addon.Alerts.SettingsChanged()
+    if addon.JournalCatalog and addon.JournalCatalog.migrateScopes then addon.JournalCatalog.migrateScopes(window.store.messages) end
     if window.ApplyLayout then window:ApplyLayout() end
     if window.Render then window:Render() end
     local selectedID
@@ -3493,10 +4144,21 @@ local function alertControls(controls)
         return control
     end
     local function slider(pane, subTab, label, minimum, maximum, step, unit, key, y)
+        -- The style a drag began with: a layout switch must not redirect it.
+        local dragged
         local control = makeSlider(pane, label, minimum, maximum, step, unit, function() return style()[key] end, function(value)
-            style()[key] = value
-            Editor:requestAlertStyleApply(style().uid, key)
+            local target = dragged or style()
+            target[key] = value
+            Editor:requestAlertStyleApply(target.uid, key)
         end)
+        local function endDrag()
+            if not dragged then return end
+            dragged = nil
+            control.refresh()
+        end
+        control.slider:HookScript("OnMouseDown", function() dragged = style() end)
+        control.slider:HookScript("OnMouseUp", endDrag)
+        control.slider:HookScript("OnHide", endDrag)
         control:SetPoint("TOPLEFT", 0, y)
         add(control, subTab)
         return control
@@ -3565,17 +4227,21 @@ end
 -- returns the rows and the style uid a row uses.
 local function buildAlertRouting(tab, ui)
     local settings, style, add = ui.settings, ui.style, ui.add
-    sectionTitle(tab, "Where", -52)
+    sectionTitle(tab, "Where", -60)
     local function caption(text, x)
         local note = makeNote(tab, "GameFontDisableSmall")
-        note:SetPoint("TOPLEFT", x, -56)
+        note:SetPoint("TOPLEFT", x, -64)
         note:SetText(text)
     end
-    caption("/say, /yell", 202)
-    caption("Whispers", 282)
-    caption("Style", 348)
+    -- The grid ends a little before the Style Editor's gold box.
+    caption("/say, /yell", 194)
+    caption("Whispers", 260)
+    caption("Style", 324)
     Editor.alertRoutingRows = {}
-    local rows = {
+    local rows = addon.IsForever and {
+        { "dungeon", "Dungeons" }, { "battleground", "Battlegrounds" },
+        { "world", "Groups in the open world" }, { "solo", "Solo in the open world" },
+    } or {
         { "dungeon", "Dungeons & Mythic+" }, { "raid", "Raids" }, { "delve", "Delves" },
         { "scenario", "Scenarios" }, { "battleground", "Battlegrounds" }, { "arena", "Arenas" },
         { "world", "Groups in the open world" }, { "solo", "Solo in the open world" },
@@ -3601,10 +4267,16 @@ local function buildAlertRouting(tab, ui)
     end
     for index, item in ipairs(rows) do
         local kind, label = item[1], item[2]
-        local y = -78 - (index - 1) * 34
+        local y = -86 - (index - 1) * 34
         local row = { kind = kind }
+        -- Tinted while the Style Editor shows this row's style.
+        local tint = tab:CreateTexture(nil, "BACKGROUND")
+        tint:SetColorTexture(1, 0.82, 0.2, 0.12)
+        tint:SetPoint("TOPLEFT", -4, y + 4)
+        tint:SetSize(460, 30)
+        row.tint = tint
         local labelButton = CreateFrame("Button", nil, tab)
-        labelButton:SetSize(kind == "solo" and 180 or 172, 22)
+        labelButton:SetSize(kind == "solo" and 168 or 158, 22)
         labelButton.text = labelButton:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         labelButton.text:SetPoint("LEFT", 0, 0)
         labelButton.text:SetText(label)
@@ -3619,6 +4291,7 @@ local function buildAlertRouting(tab, ui)
             selectRow(kind)
         end)
         row.label = labelButton
+        labelButton.refresh = function() tint:SetShown(rowUID(kind) == style().uid) end
         add(labelButton)
         if kind ~= "solo" then
             local enabled = makeOption(tab, "", function()
@@ -3651,11 +4324,11 @@ local function buildAlertRouting(tab, ui)
             if editorField then Editor[editorField] = control end
             return control
         end
-        row.sayYell = channel(kind == "solo" and "soloWorld" or "sayYell", 212,
+        row.sayYell = channel(kind == "solo" and "soloWorld" or "sayYell", 204,
             kind == "dungeon" and "alertsSayYellCheck" or nil)
-        row.whispers = channel(kind == "solo" and "soloWorldWhispers" or "whispers", 290,
+        row.whispers = channel(kind == "solo" and "soloWorldWhispers" or "whispers", 268,
             kind == "dungeon" and "alertsWhispersCheck" or nil)
-        local chooser = makeDropdown(tab, 122, function(_, root)
+        local chooser = makeDropdown(tab, 130, function(_, root)
             for _, candidate in ipairs(settings().styles) do
                 root:CreateRadio(candidate.name, function(uid)
                     return rowUID(kind) == uid
@@ -3674,7 +4347,7 @@ local function buildAlertRouting(tab, ui)
                 new:SetEnabled(false)
             end
         end)
-        chooser:SetPoint("TOPLEFT", 346, y)
+        chooser:SetPoint("TOPLEFT", 322, y)
         -- Solo has no tick box: its style matters only while a channel is on.
         chooser.alertEnabled = function()
             if kind == "solo" then return settings().soloWorld or settings().soloWorldWhispers end
@@ -3695,9 +4368,33 @@ end
 local function buildAlertStylePicker(tab, ui, rows, rowUID)
     local settings, style, apply, add = ui.settings, ui.style, ui.apply, ui.add
     local right = CreateFrame("Frame", nil, tab)
-    right:SetPoint("TOPLEFT", 480, -52)
-    right:SetSize(288, 510)
-    sectionTitle(right, "Style", 0)
+    right:SetPoint("TOPLEFT", 480, -60)
+    right:SetSize(288, 532)
+    sectionTitle(right, "Style Editor", 0)
+    -- Everything the selected style controls sits in one box; the picker
+    -- sits on its top edge like a tab, so the box reads as "this style".
+    local box = {}
+    local fill = right:CreateTexture(nil, "BACKGROUND")
+    fill:SetColorTexture(1, 1, 1, 0.04)
+    fill:SetPoint("TOPLEFT", -16, -33)
+    fill:SetPoint("BOTTOMRIGHT", 6, 4)
+    box.fill = fill
+    local function edge(point, relative, width, height)
+        local line = right:CreateTexture(nil, "BORDER")
+        line:SetColorTexture(0.85, 0.68, 0.25, 0.55)
+        line:SetPoint(point, fill, relative)
+        if width then line:SetWidth(width) else line:SetHeight(height) end
+        return line
+    end
+    box.top = edge("TOPLEFT", "TOPLEFT", nil, 1)
+    box.top:SetPoint("TOPRIGHT", fill, "TOPRIGHT")
+    box.bottom = edge("BOTTOMLEFT", "BOTTOMLEFT", nil, 1)
+    box.bottom:SetPoint("BOTTOMRIGHT", fill, "BOTTOMRIGHT")
+    box.left = edge("TOPLEFT", "TOPLEFT", 1)
+    box.left:SetPoint("BOTTOMLEFT", fill, "BOTTOMLEFT")
+    box.right = edge("TOPRIGHT", "TOPRIGHT", 1)
+    box.right:SetPoint("BOTTOMRIGHT", fill, "BOTTOMRIGHT")
+    Editor.alertStyleBox = box
     local picker = makeDropdown(right, 180, function(_, root)
         for _, candidate in ipairs(settings().styles) do
             root:CreateRadio(candidate.name, function(uid)
@@ -3743,9 +4440,12 @@ local function buildAlertStylePicker(tab, ui, rows, rowUID)
                 local current = style()
                 -- Content using the deleted style falls back to the first
                 -- remaining style.
+                local owner = settings()
                 local replacement = settings().styles[1] == current and settings().styles[2] or settings().styles[1]
                 StaticPopup_Show("BOSUN_ALERT_STYLE_DELETE", current.name, replacement.name, { delete = function()
-                    -- An import while the popup was open may have removed either.
+                    -- A layout switch or an import while the popup was open may
+                    -- have changed the settings in use, or removed either.
+                    if settings() ~= owner then return end
                     if not (Core.Alerts.styleByUID(settings(), current.uid) and Core.Alerts.styleByUID(settings(), replacement.uid)) then return end
                     for index, candidate in ipairs(settings().styles) do
                         if candidate == current then table.remove(settings().styles, index) break end
@@ -3846,7 +4546,7 @@ local function buildAlertSubTabs(right, controls)
         previousTab = button
         local pane = CreateFrame("Frame", nil, right)
         pane:SetPoint("TOPLEFT", 0, -164)
-        pane:SetSize(285, 346)
+        pane:SetSize(285, 368)
         panes[item[1]] = pane
     end
     Editor.alertStyleSubTabButtons = names
@@ -3961,11 +4661,16 @@ local function buildAlertTextPane(ui, text)
     Editor.alertStyleNameWidthSlider.alertEnabled = function()
         return style().senderDisplay == "name"
     end
-    local ownColor = option(text, "text", "Own messages in my color", "ownColorEnabled")
-    ownColor:SetPoint("TOPLEFT", 0, -314)
+    -- My own messages: whether this style shows them, and in my color.
+    local showOwn = option(text, "text", "Show my own messages", "showOwn")
+    showOwn:SetPoint("TOPLEFT", 0, -314)
+    Editor.alertsShowOwnCheck = showOwn
+    local ownColor = option(text, "text", "In my color", "ownColorEnabled")
+    ownColor:SetPoint("TOPLEFT", 24, -338)
+    ownColor.alertEnabled = function() return style().showOwn end
     Editor.alertStyleOwnColorCheck = ownColor
-    Editor.alertStyleOwnColorSwatch = swatch(text, "text", nil, "ownColor", 200, -316, function()
-        return settings().showOwn and style().ownColorEnabled
+    Editor.alertStyleOwnColorSwatch = swatch(text, "text", nil, "ownColor", 124, -340, function()
+        return style().showOwn and style().ownColorEnabled
     end)
     withTooltip(Editor.alertStyleOwnColorSwatch, "My message color")
 end
@@ -3973,8 +4678,8 @@ end
 local function buildAlertMotionPane(ui, motion)
     local style, apply, dropdown, slider = ui.style, ui.apply, ui.dropdown, ui.slider
     local animation
-    animation = dropdown(motion, "motion", "Animation", 180, 0, 0, function(_, root)
-        for _, choice in ipairs({ { "Slide up", "slide" }, { "Pop (DBM style)", "grow" }, { "None", "none" } }) do
+    animation = dropdown(motion, "motion", "Animation", 150, 0, 0, function(_, root)
+        for _, choice in ipairs({ { "Slide in", "slide" }, { "Pop (DBM style)", "grow" }, { "Fade in", "fade" }, { "None", "none" } }) do
             root:CreateRadio(choice[1], function(value)
                 return style().entryAnimation == value
             end, function(value)
@@ -3984,10 +4689,30 @@ local function buildAlertMotionPane(ui, motion)
         end
     end, function()
         regenerate(animation)
-        local names = { slide = "Slide up", grow = "Pop (DBM style)", none = "None" }
-        animation:OverrideText(names[style().entryAnimation] or "Slide up")
+        local names = { slide = "Slide in", grow = "Pop (DBM style)", fade = "Fade in", none = "None" }
+        animation:OverrideText(names[style().entryAnimation] or "Slide in")
     end)
     Editor.alertStyleAnimationDropdown = animation
+    -- Beside Animation: the grow direction is also the direction alerts slide in.
+    local grow
+    grow = dropdown(motion, "motion", "Grow", 110, 160, 0, function(_, root)
+        root:CreateRadio("Down", function()
+            return style().growDirection == "down"
+        end, function()
+            addon.Alerts.SetGrowDirection(style().uid, "down")
+            Editor:refreshSettings()
+        end)
+        root:CreateRadio("Up", function()
+            return style().growDirection == "up"
+        end, function()
+            addon.Alerts.SetGrowDirection(style().uid, "up")
+            Editor:refreshSettings()
+        end)
+    end, function()
+        regenerate(grow)
+        grow:OverrideText(style().growDirection == "up" and "Up" or "Down")
+    end)
+    Editor.alertStyleGrowDropdown = grow
     Editor.alertStyleDurationSlider = slider(motion, "motion", "Time on screen", 1, 10, .5, "s", "duration", -54)
     slider(motion, "motion", "Fade-out", 0, 5, .25, "s", "fade", -124)
     slider(motion, "motion", "Alerts shown at once", 1, 10, 1, "", "maxAlerts", -194)
@@ -4052,30 +4777,11 @@ end
 
 local function buildAlertPositionPane(ui, position)
     local style, add, option, dropdown = ui.style, ui.add, ui.option, ui.dropdown
-    local grow
-    grow = dropdown(position, "position", "Grow", 180, 0, 0, function(_, root)
-        root:CreateRadio("Down", function()
-            return style().growDirection == "down"
-        end, function()
-            addon.Alerts.SetGrowDirection(style().uid, "down")
-            Editor:refreshSettings()
-        end)
-        root:CreateRadio("Up", function()
-            return style().growDirection == "up"
-        end, function()
-            addon.Alerts.SetGrowDirection(style().uid, "up")
-            Editor:refreshSettings()
-        end)
-    end, function()
-        regenerate(grow)
-        grow:OverrideText(style().growDirection == "up" and "Up" or "Down")
-    end)
-    Editor.alertStyleGrowDropdown = grow
     local centerX = option(position, "position", "Center horizontally", "centerX")
-    centerX:SetPoint("TOPLEFT", 0, -48)
+    centerX:SetPoint("TOPLEFT", 0, 0)
     Editor.alertStyleCenterXCheck = centerX
     local centerY = option(position, "position", "Center vertically", "centerY")
-    centerY:SetPoint("TOPLEFT", 0, -72)
+    centerY:SetPoint("TOPLEFT", 0, -24)
     Editor.alertStyleCenterYCheck = centerY
     local function positionBox(label, key, minimum, maximum, y, centerKey, unit)
         local block = CreateFrame("Frame", nil, position)
@@ -4161,12 +4867,12 @@ local function buildAlertPositionPane(ui, position)
         return block, box, block.minus, block.plus
     end
     Editor.alertStyleXControl, Editor.alertStyleXBox, Editor.alertStyleXMinus, Editor.alertStyleXPlus =
-        positionBox("X", "x", -4000, 4000, -106, "centerX")
+        positionBox("X", "x", -4000, 4000, -58, "centerX")
     Editor.alertStyleYControl, Editor.alertStyleYBox, Editor.alertStyleYMinus, Editor.alertStyleYPlus = positionBox(function()
         return style().growDirection == "up" and "Y (bottom edge)" or "Y (top edge)"
-    end, "y", -4000, 4000, -158, "centerY")
+    end, "y", -4000, 4000, -110, "centerY")
     Editor.alertStyleWidthControl, Editor.alertStyleWidthBox, Editor.alertStyleWidthMinus, Editor.alertStyleWidthPlus =
-        positionBox("Width", "width", 150, 1200, -210, nil, "px")
+        positionBox("Width", "width", 150, 1200, -162, nil, "px")
 end
 
 -- The Alerts page keeps routing and style editing together.  The style panes
@@ -4174,6 +4880,38 @@ end
 local function buildAlertsTab(tab, controls)
     local ui = alertControls(controls)
     local settings, add = ui.settings, ui.add
+    local function layoutName(limit)
+        local name = addon.window.layout.name:gsub("[%c|]", "")
+        local cut = Core.Schema.cutCharacters(name, limit)
+        return cut == name and name or cut .. "..."
+    end
+    local function ownLabel() return "Only this layout: " .. layoutName(20) end
+    local scopeCaption = makeNote(tab, "GameFontHighlightSmall")
+    scopeCaption:SetPoint("TOPLEFT", 0, -8)
+    scopeCaption:SetText("These settings apply to:")
+    local function isOwn()
+        return Core.Layouts.alertsOwner(BosunDB, addon.window.layout) == addon.window.layout
+    end
+    local scope = makeDropdown(tab, 280, function(_, root)
+        local function isSelected(own) return isOwn() == own end
+        local function choose(own)
+            addon.Alerts.SetLayoutOwn(own)
+            Editor:refreshSettings()
+        end
+        root:CreateRadio("All layouts", isSelected, choose, false)
+        root:CreateRadio(ownLabel(), isSelected, choose, true)
+    end)
+    scope:SetPoint("LEFT", scopeCaption, "RIGHT", 8, 0)
+    scope.refresh = function()
+        regenerate(scope)
+        scope:OverrideText(isOwn() and ownLabel() or "All layouts")
+    end
+    withTooltip(scope, function()
+        return "\"All layouts\" share one set of alert settings. \"Only this layout\" gives " .. layoutName(64)
+            .. " its own copy to change. Going back to \"All layouts\" keeps that copy for next time."
+    end)
+    controls[#controls + 1] = scope
+    Editor.alertScopeCaption, Editor.alertScopeDropdown = scopeCaption, scope
     local master = makeOption(tab, "Enable chat alerts", function()
         return settings().enabled
     end, function(value)
@@ -4181,23 +4919,12 @@ local function buildAlertsTab(tab, controls)
         addon.Alerts.ApplySettings()
         Editor:refreshSettings()
     end)
-    master:SetPoint("TOPLEFT", 0, 0)
+    master:SetPoint("TOPLEFT", 0, -31)
     Editor.alertsEnabledCheck = master
     add(master, nil, true)
     local hint = makeNote(tab, "GameFontDisableSmall")
-    hint:SetPoint("TOPLEFT", 0, -24)
-    hint:SetWidth(500)
+    hint:SetPoint("LEFT", master.label, "RIGHT", 12, 0)
     hint:SetText("Shows chat from the group channel Bosun sends to.")
-    local own = makeOption(tab, "Show my own messages", function()
-        return settings().showOwn
-    end, function(value)
-        settings().showOwn = value
-        addon.Alerts.ApplySettings()
-        Editor:refreshSettings()
-    end)
-    own:SetPoint("TOPLEFT", 560, 0)
-    Editor.alertsShowOwnCheck = own
-    add(own)
 
     local rows, rowUID = buildAlertRouting(tab, ui)
     local right = buildAlertStylePicker(tab, ui, rows, rowUID)
@@ -4366,7 +5093,7 @@ local function buildGeneralTab(tab, controls, RIGHT_COLUMN)
         function() return window().profile.perSpec end,
         function(value) window():SetPerSpec(value); Editor:refreshSettings() end)
     perSpec:SetPoint("TOPLEFT", RIGHT_COLUMN, -20)
-    controls[#controls + 1] = perSpec
+    if addon.IsForever then perSpec:Hide() else controls[#controls + 1] = perSpec end
 
     -- One layout choice per spec of the player's class (ElvUI-style). The
     -- active spec's choice is the active layout.
@@ -4380,13 +5107,13 @@ local function buildGeneralTab(tab, controls, RIGHT_COLUMN)
         local caption = makeNote(specRow, "GameFontNormalSmall")
         local dropdown = makeDropdown(specRow, 110, layoutMenu(
             function(id)
-                local specID = GetSpecializationInfo(index)
+                local specID = GetSpecializationInfo and GetSpecializationInfo(index)
                 return specID and window().profile.specLayouts[specID] == id
             end,
             function(id)
-                local specID = GetSpecializationInfo(index)
+                local specID = GetSpecializationInfo and GetSpecializationInfo(index)
                 if not specID then return end
-                if index == GetSpecialization() then
+                if GetSpecialization and index == GetSpecialization() then
                     window():SelectLayout(id)
                 else
                     window().profile.specLayouts[specID] = id
@@ -4402,7 +5129,8 @@ local function buildGeneralTab(tab, controls, RIGHT_COLUMN)
         local width = math.floor((SETTINGS_WIDTH - SPEC_GAP * (math.max(count, 1) - 1)) / math.max(count, 1))
         local active = GetSpecialization and GetSpecialization()
         for index, column in ipairs(specRow.columns) do
-            local specID, name = GetSpecializationInfo(index)
+            local specID, name
+            if GetSpecializationInfo then specID, name = GetSpecializationInfo(index) end
             local shown = index <= count and specID ~= nil
             column.caption:SetShown(shown)
             column.dropdown:SetShown(shown)
@@ -4432,7 +5160,8 @@ local function buildGeneralTab(tab, controls, RIGHT_COLUMN)
         Editor.layoutHelp:ClearAllPoints()
         Editor.layoutHelp:SetPoint("TOPLEFT", 0, top)
         rest:ClearAllPoints()
-        rest:SetPoint("TOPLEFT", 0, top - 38)
+        -- Below the help text, however many lines it wraps to.
+        rest:SetPoint("TOPLEFT", Editor.layoutHelp, "BOTTOMLEFT", 0, -12)
     end
 
     -- Repeat limits (account-wide).
@@ -4448,6 +5177,29 @@ local function buildGeneralTab(tab, controls, RIGHT_COLUMN)
         function(value) addon.settings.interval = value; window():SetCooldowns(addon.settings.cooldown, value) end)
     interval:SetPoint("TOPLEFT", 8, -46)
     controls[#controls + 1] = interval.box
+
+    -- End-of-key announcement (Runtime/Advertise.lua). Account-wide.
+    local Advertise = addon.Advertise
+    -- Full width, above the Test mode / Import / Export row.
+    Editor.announceTitle = sectionTitle(rest, "Spread the word!", -276)
+    local afterKey = makeOption(rest, "Announce Bosun usage after Mythic+ keys",
+        function() return Advertise.Settings().advertiseAfterKey end,
+        function(value) Advertise.Settings().advertiseAfterKey = value end)
+    afterKey:SetPoint("TOPLEFT", 0, -294)
+    if addon.IsForever then
+        Editor.announceTitle:Hide()
+        afterKey:Hide()
+    else
+        controls[#controls + 1] = afterKey
+    end
+    Editor.announceAfterKeyCheck = afterKey
+    local announceNote = makeNote(rest, "GameFontDisableSmall")
+    announceNote:SetPoint("TOPLEFT", 24, -318)
+    announceNote:SetWidth(SETTINGS_WIDTH - 24)
+    announceNote:SetJustifyH("LEFT")
+    announceNote:SetText("\"" .. Advertise.StatsText(12, 2) .. "\"")
+    if addon.IsForever then announceNote:Hide() end
+    Editor.announceNote = announceNote
 
     -- Visibility (layout).
     sectionTitle(rest, "Panel visibility", -78)
@@ -4501,20 +5253,65 @@ local function buildGeneralTab(tab, controls, RIGHT_COLUMN)
         function(value) layout().scale = value / 100; relayout() end)
     scale:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -22)
     controls[#controls + 1] = scale
-    local hideFrame = makeOption(rest, "Hide panel frame (buttons only)",
-        function() return layout().hideFrame end,
-        function(value) layout().hideFrame = value; relayout(); Editor:refreshSettings() end)
-    hideFrame:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -152)
-    controls[#controls + 1] = hideFrame
-    local function frameShown() return not layout().hideFrame end
-    makeColorSwatch(rest, controls, "Panel background", "frameBackground", SETTINGS_THIRD_COLUMN, -180, frameShown)
-    makeColorSwatch(rest, controls, "Panel border", "frameBorder", SETTINGS_THIRD_COLUMN, -204, frameShown)
 
     local rows = makeSlider(rest, "Callouts shown before scrolling", 1, 100, 1, "",
         function() return layout().maxRows end,
-        function(value) layout().maxRows = value; relayout() end)
+        function(value) if addon.window then layout().maxRows = value; relayout() end end)
     rows:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -92)
     controls[#controls + 1] = rows
+    do
+        local slider = rows.slider
+        local hovering, dragging, lastChange, timer = false, false, nil, nil
+        local function cancelTimer()
+            if timer then timer:Cancel(); timer = nil end
+        end
+        local function hidePreview()
+            cancelTimer()
+            hovering, dragging, lastChange = false, false, nil
+            if addon.window then addon.window:HideRowsPreview() end
+        end
+        local function showPreview(value)
+            if addon.window then addon.window:ShowRowsPreview(value) end
+        end
+        local function scheduleHide(delay)
+            cancelTimer()
+            timer = C_Timer.NewTimer(delay, function()
+                timer = nil
+                if not hovering and not dragging and addon.window then addon.window:HideRowsPreview() end
+            end)
+        end
+        local function afterLeave()
+            local remaining = lastChange and math.max(0, 3 - (GetTime() - lastChange)) or 0
+            scheduleHide(math.max(1.5, remaining))
+        end
+        slider:HookScript("OnEnter", function()
+            hovering = true
+            cancelTimer()
+            if addon.window then showPreview(layout().maxRows) end
+        end)
+        slider:HookScript("OnLeave", function()
+            hovering = false
+            if not dragging and addon.window then afterLeave() end
+        end)
+        slider:HookScript("OnMouseDown", function()
+            dragging = true; cancelTimer()
+            if addon.window then showPreview(layout().maxRows) end
+        end)
+        slider:HookScript("OnMouseUp", function()
+            dragging = false
+            if not hovering and addon.window then afterLeave() end
+        end)
+        slider:HookScript("OnValueChanged", function(_, value, userInput)
+            if not userInput or not addon.window then return end
+            lastChange = GetTime()
+            showPreview(value)
+            scheduleHide(3)
+        end)
+        withTooltip(slider, "Hover or drag to see the panel's full height on screen.")
+        Editor.settingsFrame:HookScript("OnHide", hidePreview)
+        Editor.frame:HookScript("OnHide", hidePreview)
+        Editor.rowsSlider = rows
+    end
     -- Scrolling the list is blocked in combat (it moves secure buttons).
     local scrollWarning = CreateFrame("Button", nil, rows)
     scrollWarning:SetSize(14, 14)
@@ -4525,12 +5322,12 @@ local function buildGeneralTab(tab, controls, RIGHT_COLUMN)
     local growUp = makeOption(rest, "Title bar at the bottom (grow upward)",
         function() return layout().growUp end,
         function(value) window():SetGrowUp(value); Editor:refreshSettings() end)
-    growUp:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -232)
+    growUp:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -152)
     controls[#controls + 1] = growUp
     local topDown = makeOption(rest, "...but keep top-to-bottom order",
         function() return layout().growUpTopDown end,
         function(value) layout().growUpTopDown = value; relayout() end)
-    topDown:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN + 24, -256)
+    topDown:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN + 24, -176)
     local refreshTopDown = topDown.refresh
     topDown.refresh = function()
         refreshTopDown()
@@ -4539,8 +5336,25 @@ local function buildGeneralTab(tab, controls, RIGHT_COLUMN)
     end
     controls[#controls + 1] = topDown
 
+    -- Account-wide (Runtime/Launcher.lua).
+    local minimapTitle = sectionTitle(rest, "Minimap", 0)
+    minimapTitle:ClearAllPoints()
+    minimapTitle:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -210)
+    local minimapButton = makeOption(rest, "Show minimap button",
+        function() return not addon.Launcher.Settings().hide end,
+        function(value) addon.Launcher.SetHidden(not value) end)
+    minimapButton:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -228)
+    controls[#controls + 1] = minimapButton
+    Editor.minimapButtonCheck = minimapButton
+
     Editor.testModeButton = makeButton(rest, "Test mode", 80)
-    Editor.testModeButton:SetPoint("TOPLEFT", 0, -276)
+    -- Below the announce note, however many lines it wraps to, with a gap
+    -- so the row does not read as part of the Announce section.
+    if addon.IsForever then
+        Editor.testModeButton:SetPoint("TOPLEFT", 0, -276)
+    else
+        Editor.testModeButton:SetPoint("TOPLEFT", Editor.announceNote, "BOTTOMLEFT", -24, -32)
+    end
     Editor.testModeButton:SetScript("OnClick", function() if addon.OpenTestMode then addon.OpenTestMode() end end)
     withTooltip(Editor.testModeButton, "Preview the callout panel as another class, spec or role, with a different group, or in another instance.")
     -- Import and Export share the bottom row with Test mode.
@@ -4561,8 +5375,15 @@ local function buildAppearanceTab(tab, controls, RIGHT_COLUMN)
     Editor.layoutNote = makeNote(tab, "GameFontDisableSmall")
     Editor.layoutNote:SetPoint("TOPLEFT", 0, 0)
 
-    -- Buttons.
-    sectionTitle(tab, "Buttons", -20)
+    -- Three themed columns: Text | Button shape & icons | Colors. Separator
+    -- and Sent checkmarks run across the full width below them.
+    sectionTitle(tab, "Text", -20)
+    local shapeTitle = sectionTitle(tab, "Button shape & icons", -20)
+    shapeTitle:ClearAllPoints()
+    shapeTitle:SetPoint("TOPLEFT", RIGHT_COLUMN, -20)
+    local colorsTitle = sectionTitle(tab, "Colors", -20)
+    colorsTitle:ClearAllPoints()
+    colorsTitle:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -20)
     local fontLabel = makeNote(tab, "GameFontHighlightSmall")
     fontLabel:SetPoint("TOPLEFT", 0, -40)
     fontLabel:SetText("Font")
@@ -4584,17 +5405,17 @@ local function buildAppearanceTab(tab, controls, RIGHT_COLUMN)
     local fontSize = makeSlider(tab, "Font size", 8, 30, 1, "px",
         function() return layout().fontSize end,
         function(value) layout().fontSize = value; Editor:requestPanelRelayout() end)
-    fontSize:SetPoint("TOPLEFT", RIGHT_COLUMN, -40)
+    fontSize:SetPoint("TOPLEFT", 0, -100)
     controls[#controls + 1] = fontSize
     local height = makeSlider(tab, "Button height", 16, 48, 1, "px",
         function() return layout().buttonHeight end,
         function(value) layout().buttonHeight = value; Editor:requestPanelRelayout() end)
-    height:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -40)
+    height:SetPoint("TOPLEFT", RIGHT_COLUMN, -40)
     controls[#controls + 1] = height
     local spacing = makeSlider(tab, "Button padding (below 0 overlaps)", -4, 20, 1, "px",
         function() return layout().spacing end,
         function(value) layout().spacing = value; Editor:requestPanelRelayout() end)
-    spacing:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -100)
+    spacing:SetPoint("TOPLEFT", RIGHT_COLUMN, -100)
     controls[#controls + 1] = spacing
 
     -- Text effects (ElvUI-style): outline style and drop shadow.
@@ -4606,7 +5427,7 @@ local function buildAppearanceTab(tab, controls, RIGHT_COLUMN)
         { value = "MONOCHROME,OUTLINE", text = "Monochrome outline" },
     }
     local outlineLabel = makeNote(tab, "GameFontHighlightSmall")
-    outlineLabel:SetPoint("TOPLEFT", 0, -100)
+    outlineLabel:SetPoint("TOPLEFT", 0, -166)
     outlineLabel:SetText("Outline")
     local outlineDropdown = makeDropdown(tab, SLIDER_WIDTH, function(_, root)
         for _, outline in ipairs(OUTLINES) do
@@ -4616,7 +5437,7 @@ local function buildAppearanceTab(tab, controls, RIGHT_COLUMN)
                 outline.value)
         end
     end)
-    outlineDropdown:SetPoint("TOPLEFT", 0, -116)
+    outlineDropdown:SetPoint("TOPLEFT", 0, -182)
     outlineDropdown.refresh = function()
         regenerate(outlineDropdown)
         for _, outline in ipairs(OUTLINES) do
@@ -4627,7 +5448,7 @@ local function buildAppearanceTab(tab, controls, RIGHT_COLUMN)
     local shadow = makeSlider(tab, "Shadow (0 = none)", 0, 3, 1, "px",
         function() return layout().fontShadow end,
         function(value) layout().fontShadow = value; Editor:requestPanelRelayout() end)
-    shadow:SetPoint("TOPLEFT", RIGHT_COLUMN, -100)
+    shadow:SetPoint("TOPLEFT", 0, -226)
     controls[#controls + 1] = shadow
 
     -- Label alignment and filter-icon placement.
@@ -4657,7 +5478,7 @@ local function buildAppearanceTab(tab, controls, RIGHT_COLUMN)
         { value = "LEFT", text = "Left" },
         { value = "CENTER", text = "Center" },
         { value = "RIGHT", text = "Right" },
-    }, 0, -166)
+    }, 0, -292)
     choiceDropdown("Filter icons", "iconPlacement", {
         { value = "TEXT_LEFT", text = "Before the text" },
         { value = "TEXT_RIGHT", text = "After the text" },
@@ -4667,8 +5488,7 @@ local function buildAppearanceTab(tab, controls, RIGHT_COLUMN)
 
     local skins = {}
     for _, key in ipairs(addon.BUTTON_SKIN_ORDER) do skins[#skins + 1] = { value = key, text = addon.BUTTON_SKINS[key].name } end
-    choiceDropdown("Button style", "buttonSkin", skins, SETTINGS_THIRD_COLUMN, -166)
-    -- Beside Button style; the flat-style colors sit under Button style.
+    choiceDropdown("Button style", "buttonSkin", skins, SETTINGS_THIRD_COLUMN, -40)
     Editor.iconHoverScaleDropdown = choiceDropdown("Enlarge icon on hover", "iconHoverScale", {
         { value = 1, text = "Off" },
         { value = 1.25, text = "125%" },
@@ -4681,38 +5501,48 @@ local function buildAppearanceTab(tab, controls, RIGHT_COLUMN)
         makeColorSwatch(tab, controls, label, key, x or RIGHT_COLUMN, y, isShown or function() return layout().buttonSkin == "flat" end)
     end
     colorSwatch("Color", "fontColor", -36, 120, function() return true end)
-    colorSwatch("Flat background", "flatBackground", -246, SETTINGS_THIRD_COLUMN)
-    colorSwatch("Flat border", "flatBorder", -270, SETTINGS_THIRD_COLUMN)
+    colorSwatch("Flat background", "flatBackground", -92, SETTINGS_THIRD_COLUMN)
+    colorSwatch("Flat border", "flatBorder", -116, SETTINGS_THIRD_COLUMN)
+    -- The panel frame's colors sit with the button colors.
+    local hideFrame = makeOption(tab, "Hide panel frame (buttons only)",
+        function() return layout().hideFrame end,
+        function(value) layout().hideFrame = value; relayout(); Editor:refreshSettings() end)
+    hideFrame:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -148)
+    controls[#controls + 1] = hideFrame
+    Editor.hideFrameCheck = hideFrame
+    local function frameShown() return not layout().hideFrame end
+    makeColorSwatch(tab, controls, "Panel background", "frameBackground", SETTINGS_THIRD_COLUMN, -176, frameShown)
+    makeColorSwatch(tab, controls, "Panel border", "frameBorder", SETTINGS_THIRD_COLUMN, -200, frameShown)
 
-    sectionTitle(tab, "Separator", -310)
+    sectionTitle(tab, "Separator", -366)
     local thickness = makeSlider(tab, "Line thickness", 1, 8, 1, "px",
         function() return layout().separatorThickness end,
         function(value) layout().separatorThickness = value; Editor:requestPanelRelayout() end)
-    thickness:SetPoint("TOPLEFT", 0, -330)
+    thickness:SetPoint("TOPLEFT", 0, -386)
     controls[#controls + 1] = thickness
     local padding = makeSlider(tab, "Space above and below the line", 0, 20, 1, "px",
         function() return layout().separatorPadding end,
         function(value) layout().separatorPadding = value; Editor:requestPanelRelayout() end)
-    padding:SetPoint("TOPLEFT", RIGHT_COLUMN, -330)
+    padding:SetPoint("TOPLEFT", RIGHT_COLUMN, -386)
     controls[#controls + 1] = padding
-    colorSwatch("Line color", "separatorColor", -332, SETTINGS_THIRD_COLUMN, function() return true end)
+    colorSwatch("Line color", "separatorColor", -388, SETTINGS_THIRD_COLUMN, function() return true end)
     -- Shows the separator on the callout panel between two sample buttons,
     -- until clicked again or the Appearance tab is left.
     Editor.separatorPreviewButton = makeButton(tab, "Preview", 110)
-    Editor.separatorPreviewButton:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -362)
+    Editor.separatorPreviewButton:SetPoint("TOPLEFT", SETTINGS_THIRD_COLUMN, -418)
     Editor.separatorPreviewButton:SetScript("OnClick", function()
         Editor:setSeparatorPreview(not (addon.window and addon.window.separatorPreview))
     end)
     withTooltip(Editor.separatorPreviewButton, "Show the separator on the callout panel between a sample instance callout and your groups' callouts.")
 
-    sectionTitle(tab, "Sent checkmarks", -420)
+    sectionTitle(tab, "Sent checkmarks", -476)
     Editor.showCheckmarksCheck = makeOption(tab, "Show checkmarks on sent callouts",
         function() return layout().showCheckmarks end,
         function(value) layout().showCheckmarks = value; relayout() end)
-    Editor.showCheckmarksCheck:SetPoint("TOPLEFT", 0, -440)
+    Editor.showCheckmarksCheck:SetPoint("TOPLEFT", 0, -496)
     controls[#controls + 1] = Editor.showCheckmarksCheck
     Editor.clearCheckmarksButton = makeButton(tab, "Clear checkmarks", 140)
-    Editor.clearCheckmarksButton:SetPoint("TOPLEFT", 0, -466)
+    Editor.clearCheckmarksButton:SetPoint("TOPLEFT", 0, -522)
     Editor.clearCheckmarksButton:SetScript("OnClick", function()
         local win = window()
         Core.UsageState.reset(win.character)
@@ -4723,31 +5553,11 @@ local function buildAppearanceTab(tab, controls, RIGHT_COLUMN)
     clearNote:SetText("Same as /bosun resetusage")
 end
 
--- Announcing Bosun after a key (Runtime/Advertise.lua). Account-wide.
-local function buildAnnounceTab(tab, controls)
-    local Advertise = addon.Advertise
-    sectionTitle(tab, "Announce Bosun", 0)
-    local afterKey = makeOption(tab, "After a Mythic+ key, announce how the group used Bosun",
-        function() return Advertise.Settings().advertiseAfterKey end,
-        function(value) Advertise.Settings().advertiseAfterKey = value end)
-    afterKey:SetPoint("TOPLEFT", 0, -20)
-    controls[#controls + 1] = afterKey
-    Editor.announceAfterKeyCheck = afterKey
-
-    local note = makeNote(tab, "GameFontDisableSmall")
-    note:SetPoint("TOPLEFT", 0, -56)
-    note:SetWidth(560)
-    note:SetJustifyH("LEFT")
-    note:SetText("After a Mythic+ key where anyone sent a callout with Bosun, one player posts the group's "
-        .. "totals, e.g. \"" .. Advertise.StatsText(12, 2) .. "\" Players running Bosun share their counts "
-        .. "over the addon's hidden channel once the game allows chat again, and only one of them posts: someone "
-        .. "who has this on.")
-end
-
 local function buildSettingsPane(frame)
     local pane = CreateFrame("Frame", nil, frame)
     pane:SetPoint("TOPLEFT", SETTINGS_LEFT, -32)
-    pane:SetSize(SETTINGS_WIDTH, FRAME_HEIGHT - 32 - 50)
+    -- Settings has no footer buttons, so it reaches nearly to the bottom.
+    pane:SetSize(SETTINGS_WIDTH, FRAME_HEIGHT - 32 - 20)
     pane:Hide()
     Editor.settingsFrame = pane
     Editor.settingsControls = {}
@@ -4759,7 +5569,6 @@ local function buildSettingsPane(frame)
         { "general", "General", buildGeneralTab },
         { "appearance", "Callout List", buildAppearanceTab },
         { "alerts", "Alert Panel", buildAlertsTab },
-        { "announce", "Announce", buildAnnounceTab },
     }
     for _, spec in ipairs(tabs) do
         local button = makeTab(pane, spec[2])
@@ -4836,7 +5645,8 @@ local function buildTransferPanes(frame)
     Editor.exportSummary:SetWidth(FORM_WIDTH)
 
     Editor.exportTextBox = CreateFrame("ScrollFrame", nil, export, "InputScrollFrameTemplate")
-    Editor.exportTextBox:SetPoint("TOPLEFT", 0, -170)
+    -- Below the summary, however many lines it wraps to.
+    Editor.exportTextBox:SetPoint("TOPLEFT", Editor.exportSummary, "BOTTOMLEFT", 0, -8)
     Editor.exportTextBox:SetSize(FORM_WIDTH, 250)
     Editor.exportTextBox.EditBox:SetWidth(FORM_WIDTH - 22)
     Editor.exportTextBox.EditBox:SetFontObject("ChatFontNormal")
@@ -4846,7 +5656,7 @@ local function buildTransferPanes(frame)
     end)
     Editor.exportTextBox.EditBox:HookScript("OnEditFocusGained", function(box) box:HighlightText() end)
     Editor.exportCount = makeNote(export, "GameFontDisableSmall")
-    Editor.exportCount:SetPoint("TOPLEFT", 0, -426)
+    Editor.exportCount:SetPoint("TOPLEFT", Editor.exportTextBox, "BOTTOMLEFT", 0, -6)
 
     local selectAll = makeButton(export, "Select all", 82)
     selectAll:SetPoint("BOTTOMLEFT", 0, 2)
@@ -4913,7 +5723,8 @@ local function buildTransferPanes(frame)
     Editor.importPreviewSummary:SetWidth(FORM_WIDTH)
     Editor.importPreviewSummary:Hide()
     Editor.importList = CreateFrame("Frame", nil, import, "WowScrollBoxList")
-    Editor.importList:SetPoint("TOPLEFT", 0, -190)
+    -- Below the summary, however many lines it wraps to.
+    Editor.importList:SetPoint("TOPLEFT", Editor.importPreviewSummary, "BOTTOMLEFT", 0, -8)
     Editor.importList:SetSize(FORM_WIDTH, 250)
     local importScrollBar = CreateFrame("EventFrame", nil, import, "MinimalScrollBar")
     importScrollBar:SetPoint("TOPLEFT", Editor.importList, "TOPRIGHT", 4, 0)
@@ -4943,6 +5754,198 @@ local function buildTransferPanes(frame)
     end)
 end
 
+-- One row of the group page's callout list: tick box, label, filter icons and
+-- the callout's own switch.
+local function buildPageRow(row)
+    row.highlight = row:CreateTexture(nil, "HIGHLIGHT")
+    row.highlight:SetAllPoints()
+    row.highlight:SetColorTexture(1, 1, 1, 0.1)
+    row.line = row:CreateTexture(nil, "ARTWORK")
+    row.line:SetHeight(2)
+    row.line:SetPoint("LEFT", 26, 0)
+    row.line:SetPoint("RIGHT", -6, 0)
+    row.line:SetColorTexture(1, 0.82, 0, 0.6)
+    row.selectCheck = makeCheck(row, "")
+    row.selectCheck:SetSize(20, 20)
+    row.selectCheck:SetPoint("LEFT", 2, 0)
+    row.selectCheck:SetScript("OnClick", function(self)
+        Editor.pageSelection[row.message.id] = self:GetChecked() and true or nil
+        Editor:refreshPageActions()
+    end)
+    row.onCheck = makeCheck(row, "On")
+    row.onCheck:SetSize(20, 20)
+    row.onCheck:SetPoint("RIGHT", -24, 0)
+    row.onCheck:SetScript("OnClick", function(self) Editor:setCalloutsOn({ row.message }, self:GetChecked() and true or false) end)
+    row.icons = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    row.icons:SetPoint("RIGHT", row.onCheck, "LEFT", -6, 0)
+    row.labelText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.labelText:SetPoint("LEFT", 26, 0)
+    row.labelText:SetPoint("RIGHT", row.icons, "LEFT", -6, 0)
+    row.labelText:SetJustifyH("LEFT")
+    row.labelText:SetWordWrap(false)
+    row:SetScript("OnClick", function(self) Editor:openCallout(self.message) end)
+    row:SetScript("OnEnter", function(self)
+        local group = Editor:group(self.message.scope.group)
+        if not group then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(Editor:calloutStatus(group, self.message), 1, 1, 1, nil, true)
+        for _, line in ipairs(Editor:filterLines(self.message)) do GameTooltip:AddLine(line, 1, 1, 1, true) end
+        GameTooltip:Show()
+    end)
+    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+end
+
+local function initializePageRow(row, data)
+    if not row.selectCheck then buildPageRow(row) end
+    local message = data.message
+    local separator = message.kind == "separator"
+    row.message = message
+    row:EnableMouse(not separator)
+    row.line:SetShown(separator)
+    for _, region in ipairs({ row.selectCheck, row.onCheck, row.icons, row.labelText }) do region:SetShown(not separator) end
+    row.selectCheck:SetChecked(Editor.pageSelection[message.id] == true)
+    row.onCheck:SetChecked(message.enabled ~= false)
+    row.icons:SetText(separator and "" or addon.FilterIcons(message, 14, 4))
+    row.labelText:SetFontObject(labelFont(message))
+    row.labelText:SetText(separator and "" or listLabel(message))
+end
+
+-- The other groups and the instances, for "Move to..." and "Copy to...".
+local function openTargetMenu(owner, copy)
+    MenuUtil.CreateContextMenu(owner, addon.CappedMenu(function(_, root)
+        local function send(scope) Editor:sendCallouts(Editor:selectedCallouts(), scope, copy) end
+        local ordinary, collections = splitGroups(Editor:groups())
+        local function addGroup(group)
+            if group.id == Editor.pageGroupID then return end
+            root:CreateButton(group.name, function() send({ kind = "global", group = group.id }) end)
+        end
+        for _, group in ipairs(ordinary) do addGroup(group) end
+        root:CreateDivider()
+        Editor:addInstanceMenu(root, function() return false end,
+            function(id) send({ kind = "instance", instanceID = id }) end, Editor:instanceCounts())
+        if #collections == 1 and collections[1].id == Editor.pageGroupID then collections = {} end
+        addCollectionEntries(root, collections, addGroup)
+    end))
+end
+
+-- The page's list with its heading, and the actions for the ticked callouts.
+local function buildPageList(pane, top)
+    pane.countCaption = makeCaption(pane, "")
+    pane.countCaption:SetPoint("TOPLEFT", pane.showIn, "TOPLEFT", 0, top - 5)
+    pane.separatorButton = makeButton(pane, "Add separator", 110)
+    pane.separatorButton:SetPoint("TOPLEFT", pane.showIn, "TOPLEFT", FORM_WIDTH - 110, top)
+    pane.separatorButton:SetScript("OnClick", function() Editor:addSeparator("group:" .. Editor.pageGroupID) end)
+    pane.newButton = makeButton(pane, "New callout", 110)
+    pane.newButton:SetPoint("RIGHT", pane.separatorButton, "LEFT", -5, 0)
+    pane.newButton:SetScript("OnClick", function() Editor:requestNew("group:" .. Editor.pageGroupID) end)
+
+    pane.selectAll = makeCheck(pane, "Select all")
+    pane.selectAll:SetPoint("TOPLEFT", pane.showIn, "TOPLEFT", 0, top - 27)
+    pane.selectAll:SetScript("OnClick", function(self) Editor:selectAllCallouts(self:GetChecked() and true or false) end)
+    pane.actions = {}
+    local x = 100
+    local function addAction(text, width, onClick)
+        local button = makeButton(pane, text, width)
+        button:SetPoint("TOPLEFT", pane.showIn, "TOPLEFT", x, top - 28)
+        button:SetScript("OnClick", onClick)
+        x = x + width + 5
+        pane.actions[#pane.actions + 1] = button
+    end
+    addAction("Turn on", 66, function() Editor:setCalloutsOn(Editor:selectedCallouts(), true) end)
+    addAction("Turn off", 66, function() Editor:setCalloutsOn(Editor:selectedCallouts(), false) end)
+    addAction("Move to...", 78, function(self) openTargetMenu(self, false) end)
+    addAction("Copy to...", 78, function(self) openTargetMenu(self, true) end)
+    addAction("Delete...", 72, function()
+        local ids = {}
+        for index, message in ipairs(Editor:selectedCallouts()) do ids[index] = message.id end
+        StaticPopup_Show("BOSUN_EDITOR_DELETE_SELECTED", #ids == 1 and "1 callout" or #ids .. " callouts", nil, { ids = ids })
+    end)
+
+    pane.listOffset = 56 - top
+    pane.list = CreateFrame("Frame", nil, pane, "WowScrollBoxList")
+    pane.list:SetPoint("TOPLEFT", pane.showIn, "TOPLEFT", 0, -pane.listOffset)
+    pane.list:SetWidth(FORM_WIDTH - 20)
+    pane.listScrollBar = CreateFrame("EventFrame", nil, pane, "MinimalScrollBar")
+    pane.listScrollBar:SetPoint("TOPLEFT", pane.list, "TOPRIGHT", 6, 0)
+    pane.listScrollBar:SetPoint("BOTTOMLEFT", pane.list, "BOTTOMRIGHT", 6, 0)
+    local view = CreateScrollBoxListLinearView()
+    view:SetElementInitializer("Button", initializePageRow)
+    view:SetElementExtent(22)
+    ScrollUtil.InitScrollBoxListWithScrollBar(pane.list, pane.listScrollBar, view)
+end
+
+-- Shown for a group picked in the list; refreshGroupPage fills it in.
+local function buildGroupPane(frame)
+    local pane = CreateFrame("Frame", nil, frame)
+    pane:SetPoint("TOPLEFT", FORM_LEFT, -32)
+    pane:SetSize(FORM_WIDTH, FRAME_HEIGHT - 32 - 50)
+    pane:Hide()
+    Editor.groupPane = pane
+    local function group() return Editor:group(Editor.pageGroupID) end
+
+    -- The title and Rename... end short of the Settings button.
+    pane.title = makeCaption(pane, "")
+    pane.title:SetFontObject("GameFontNormalLarge")
+    pane.title:SetPoint("TOPLEFT", 0, -4)
+    pane.title:SetJustifyH("LEFT")
+    pane.title:SetWordWrap(false)
+    pane.renameButton = makeButton(pane, "Rename...", 80)
+    pane.renameButton:SetPoint("LEFT", pane.title, "RIGHT", 10, 0)
+    pane.renameButton:SetScript("OnClick", function() Editor:requestRenameGroup(group()) end)
+
+    -- A collection is opened, not switched on: its button takes the box's place.
+    pane.onCheck = makeOption(pane, "On", function() return not group().off end,
+        function(on) Editor:setGroupOff(group(), not on) end)
+    pane.onCheck:SetPoint("TOPLEFT", 0, PAGE_STATUS_TOP)
+    withTooltip(pane.onCheck, "Turns the whole group on or off. While it is off, its callouts don't show and can't be sent from your action bars. Each keeps its own setting.")
+    pane.openButton = makeButton(pane, "Open on panel", 112)
+    pane.openButton:SetPoint("TOPLEFT", 0, PAGE_STATUS_TOP)
+    pane.openButton:SetScript("OnClick", function()
+        if addon.window:IsCollectionOpen(Editor.pageGroupID) then
+            addon.window:CloseCollection(Editor.pageGroupID)
+        else
+            Editor:openGroupOnPanel(group())
+        end
+        Editor:refreshPanelStatus() -- in test mode the panel itself doesn't change
+    end)
+    pane.status = makeNote(pane)
+    pane.status:SetSpacing(2)
+
+    pane.showIn = makeCaption(pane, "Show in")
+    pane.options = {}
+    local function addOption(label, x, y, get, toggle)
+        local option = makeOption(pane, label, get, function()
+            toggle()
+            -- A refused click (the last place) has already flipped the box.
+            Editor:refreshGroupPage()
+        end)
+        option:SetPoint("TOPLEFT", pane.showIn, "TOPLEFT", x, y)
+        pane.options[#pane.options + 1] = option
+    end
+    addOption("Collections " .. ALL_BY_HAND, 0, -16, function() return group().manual == true end,
+        function() Editor:setGroupManual(group(), not group().manual) end)
+    local y
+    for index, typeID in ipairs(ALL_TYPES) do
+        y = -40 - math.floor((index - 1) / 4) * 24
+        addOption(TYPE_LABELS[typeID], (index - 1) % 4 * 120, y, function() return Editor:groupShowsIn(group(), typeID) end,
+            function() Editor:toggleGroupType(group(), typeID) end)
+    end
+
+    buildPageList(pane, y - 32)
+
+    local function addButton(text, x, onClick)
+        local button = makeButton(pane, text, 110)
+        button:SetPoint("BOTTOMLEFT", x, 0)
+        button:SetScript("OnClick", onClick)
+        return button
+    end
+    pane.upButton = addButton("Move up", 0, function() Editor:moveGroup(group(), -1) end)
+    pane.downButton = addButton("Move down", 115, function() Editor:moveGroup(group(), 1) end)
+    pane.deleteButton = addButton("Delete group", 230, function() Editor:requestDeleteGroup(group()) end)
+    pane.deleteButton:SetMotionScriptsWhileDisabled(true) -- the tooltip says why it is disabled
+    withTooltip(pane.deleteButton, "A group can be deleted once it has no callouts.")
+end
+
 local function buildEditPane(frame)
     local form = CreateFrame("Frame", nil, frame)
     form:SetPoint("TOPLEFT", FORM_LEFT, -32)
@@ -4960,6 +5963,7 @@ local function buildEditPane(frame)
     Editor.labelBox:SetPoint("TOPLEFT", 6, -18)
     Editor.labelBox:SetSize(280, 24)
     Editor.labelBox:SetAutoFocus(false)
+    Editor.labelBox:HookScript("OnEditFocusGained", function(box) Editor.lastSpellBox = box end)
     Editor.labelBox:SetMaxLetters(MAX_LABEL)
     Editor.labelBox:HookScript("OnTextChanged", function(_, userInput)
         if userInput then Editor:markDirty() else Editor:validate() end
@@ -5030,6 +6034,12 @@ local function buildEditPane(frame)
     Editor.sayCheck:SetScript("OnClick", function() Editor:markDirty() end)
     withTooltip(Editor.sayCheck, "Right-clicking this button in the callout window sends it to /say instead of group chat. Works without a group.")
 
+    Editor.mythicPlusCheck = makeCheck(form, "Hide in Mythic+ & raid bosses")
+    Editor.mythicPlusCheck:SetPoint("LEFT", Editor.sayCheck.label, "RIGHT", 12, 0)
+    Editor.mythicPlusCheck:SetScript("OnClick", function() Editor:markDirty() end)
+    withTooltip(Editor.mythicPlusCheck, "Leaves this callout out of the panel during a Mythic+ key and during raid boss fights. It shows again when the key or the fight ends.")
+    if addon.IsForever then Editor.mythicPlusCheck:Hide() end
+
     buildMessageSection(form)
     buildScopeSection(form)
     buildAudienceSection(form)
@@ -5050,7 +6060,9 @@ local function buildEditPane(frame)
     paneNote:SetSpacing(3)
     paneNote:SetText("Draws a line between the callouts above and below it, like the one between an instance's callouts and your groups' callouts. Move it with the arrows under the list.\n\nIt is only shown between two callouts that are both showing; its look is set under Settings > Callout List > Separator.")
     local removeSeparator = makeButton(pane, "Delete separator", 140)
-    removeSeparator:SetPoint("TOPLEFT", 0, -104)
+    -- Below the note, however many lines it wraps to.
+    removeSeparator:SetPoint("TOPLEFT", paneNote, "BOTTOMLEFT", 0, -12)
+    Editor.removeSeparatorButton = removeSeparator
     removeSeparator:SetScript("OnClick", function()
         if Editor.mode == "separator" and Editor.selectedID then Editor:finishDelete(Editor.selectedID) end
     end)
@@ -5087,12 +6099,17 @@ local function build()
     Editor.frame = frame
 
     Editor.combatNote = makeNote(frame, "GameFontNormalSmall")
+    -- Right of the centred title, kept to one line so it never reaches it.
     Editor.combatNote:SetPoint("TOPRIGHT", -116, -6)
-    Editor.combatNote:SetText("In combat — button changes apply after combat")
+    Editor.combatNote:SetWidth(210)
+    Editor.combatNote:SetJustifyH("RIGHT")
+    Editor.combatNote:SetWordWrap(false)
+    Editor.combatNote:SetText("Changes apply after combat")
     Editor.combatNote:SetTextColor(1, 0.7, 0.2)
 
     buildBrowsePane(frame)
     buildEditPane(frame)
+    buildGroupPane(frame)
     buildSettingsPane(frame)
     buildTransferPanes(frame)
 
@@ -5134,6 +6151,16 @@ end
 -- Open the editor, optionally on one callout. Unsaved edits are protected.
 function addon.OpenEditor(messageID)
     local frame = build()
+    if not Editor.indexListening and not addon.SpellIndex.isDone() then
+        Editor.indexListening = true
+        Editor.spellIndexNote:SetText(("Indexing spells… %d%%"):format(math.floor(addon.SpellIndex.progress() * 100)))
+        addon.SpellIndex.build(function(progress)
+            Editor.spellIndexNote:SetText(("Indexing spells… %d%%"):format(math.floor(progress * 100)))
+        end, function()
+            Editor.spellIndexNote:SetText("")
+            Editor.indexListening = false
+        end, "editor")
+    end
     local wasShown = frame:IsShown()
     if not wasShown then
         Editor.search:SetText("")
@@ -5148,16 +6175,7 @@ function addon.OpenEditor(messageID)
     if not message then return end
     -- Already editing it: nothing to switch (and nothing to confirm).
     if Editor.mode == "edit" and Editor.selectedID == messageID then return end
-    Editor:guard(function()
-        -- A search that would hide the callout is cleared.
-        local query = trim(Editor.search:GetText()):lower()
-        local text = (tostring(message.label) .. "\n" .. tostring(message.body)):lower()
-        if query ~= "" and not text:find(query, 1, true) then Editor.search:SetText("") end
-        if not Editor:inFilter(message) then
-            Editor:setFilter(message.scope.kind == "global" and scopeKey(message) or message.scope.instanceID)
-        end
-        Editor:showForm("edit", Editor:store():get(messageID))
-    end)
+    Editor:openCallout(message)
 end
 
 function addon.OpenImportPreview(text, sourceLabel)

@@ -103,10 +103,13 @@ function addon.ShowFeasibility()
     note:SetJustifyH("CENTER")
     note:SetText("Fixed secure-macro fixtures; no macro or action-bar slots. /bosun debug on shows what chat received.")
 
+    -- Protected frames cannot be anchored to regions (FontStrings), so the
+    -- buttons start below the note's measured height instead of following it.
+    local buttonTop = math.max(76, 48 + math.ceil(note:GetStringHeight() or 0))
+    frame:SetHeight(84 + #fixtures * 32 + (buttonTop - 76))
     for index, fixture in ipairs(fixtures) do
         local button = createSecureButton(frame, fixture, index)
-        -- Protected frames cannot be anchored to regions (FontStrings); anchor to the parent frame.
-        button:SetPoint("TOP", frame, "TOP", 0, -76 - ((index - 1) * 32))
+        button:SetPoint("TOP", frame, "TOP", 0, -buttonTop - ((index - 1) * 32))
         buttons[index] = button
     end
 
@@ -133,7 +136,7 @@ local diag = CreateFrame("Frame")
 diag:RegisterEvent("UI_ERROR_MESSAGE")
 for _, event in ipairs({ "CHAT_MSG_PARTY", "CHAT_MSG_PARTY_LEADER", "CHAT_MSG_RAID", "CHAT_MSG_RAID_LEADER",
     "CHAT_MSG_INSTANCE_CHAT", "CHAT_MSG_INSTANCE_CHAT_LEADER", "CHAT_MSG_SAY" }) do
-    diag:RegisterEvent(event)
+    addon.RegisterEventSafe(diag, event)
 end
 diag:SetScript("OnEvent", function(_, event, ...)
     if not addon.debug then return end

@@ -57,6 +57,7 @@ end
 -- Chat authors may come without a realm, addon-message senders always have
 -- one, so requests are keyed by "Name-Realm".
 local function fullPlayerName(player)
+    if addon.IsForever then return addon.ChatPlayerName(player) or "" end
     player = tostring(player or "")
     if player == "" or player:find("-", 1, true) then
         return player
@@ -124,7 +125,9 @@ end
 
 function Share.linkText(name, player)
     if not player then
-        player = UnitName and UnitName("player") or "Player"
+        if addon.IsForever then player = addon.FullPlayerName("player")
+        elseif UnitName then player = UnitName("player") end
+        if addon.IsSecret(player) or type(player) ~= "string" then player = "Player" end
     end
     return "[Bosun: " .. shortPlayerName(player) .. " - " .. cleanName(name) .. "]"
 end
@@ -224,7 +227,13 @@ end
 
 local function chatFilter(_, event, message, sender, ...)
     if issecretvalue and (issecretvalue(message) or issecretvalue(sender)) then return false end
-    local owner = event == "CHAT_MSG_WHISPER_INFORM" and fullPlayerName(UnitName and UnitName("player")) or sender
+    local owner = sender
+    if event == "CHAT_MSG_WHISPER_INFORM" then
+        local name
+        if addon.IsForever then name = addon.FullPlayerName("player")
+        elseif UnitName then name = UnitName("player") end
+        owner = fullPlayerName(name)
+    end
     local ok, rewritten = pcall(Share.rewrite, message, owner)
     if not ok or rewritten == message then
         return false

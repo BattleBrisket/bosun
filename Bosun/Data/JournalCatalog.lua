@@ -1,4 +1,5 @@
 local _, addon = ...
+if type(addon) == "table" and addon.IsForever then return end
 -- Builds the instance catalog from the game's own data at login:
 --   * Encounter Journal tiers (one per expansion) list every dungeon and raid,
 --     and EJ_GetInstanceByIndex's 11th return is the instance map ID that
@@ -257,7 +258,7 @@ if type(addon) == "table" and CreateFrame then
     end
     local events = CreateFrame("Frame")
     events:RegisterEvent("PLAYER_LOGIN")
-    events:RegisterEvent("CHALLENGE_MODE_MAPS_UPDATE")
+    addon.RegisterEventSafe(events, "CHALLENGE_MODE_MAPS_UPDATE")
     events:SetScript("OnEvent", function(_, event)
         if event == "PLAYER_LOGIN" then
             if C_MythicPlus and C_MythicPlus.RequestMapInfo then C_MythicPlus.RequestMapInfo() end

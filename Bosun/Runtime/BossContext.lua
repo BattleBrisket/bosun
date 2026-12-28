@@ -66,6 +66,7 @@ local function isKilled(instanceID, encounterID, difficultyID)
 end
 
 local function compute()
+    if addon.IsForever then return nil end
     local ok, _, instanceType = call(IsInInstance)
     if not ok or secret(instanceType) or instanceType ~= "raid" then
         killed, killedVisit = {}, nil
@@ -114,7 +115,7 @@ end
 local EVENTS = { "PLAYER_ENTERING_WORLD", "ZONE_CHANGED", "ZONE_CHANGED_INDOORS", "ZONE_CHANGED_NEW_AREA",
     "ENCOUNTER_END", "BOSS_KILL", "PLAYER_REGEN_ENABLED", "UPDATE_INSTANCE_INFO" }
 local events = CreateFrame("Frame")
-for _, event in ipairs(EVENTS) do events:RegisterEvent(event) end
+for _, event in ipairs(EVENTS) do addon.RegisterEventSafe(events, event) end
 events:SetScript("OnEvent", function(_, event, ...)
     if event == "ENCOUNTER_END" or event == "BOSS_KILL" then
         -- ENCOUNTER_END: encounterID, name, difficulty, size, success (1 on a

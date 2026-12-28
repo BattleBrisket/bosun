@@ -10,18 +10,26 @@ addon.SlashCommands = {
     { "import", "Import callouts from an export string" },
     { "test [instance]", "Preview callouts in test mode" },
     { "alerts [test]", "Move alert windows, or show a test alert" },
+    { "open [name | auto]", "Open a collection, or go back to automatic" },
     { "show | hide", "Show or hide the callout window" },
+    { "toggle", "Show the callout window if it is hidden, or hide it" },
+    { "minimap", "Show or hide the minimap button" },
     { "lock | unlock", "Lock or unlock the callout window" },
     { "reset", "Move the callout window back to the centre" },
     { "resetusage", "Clear the marks on used callouts" },
     { "where", "Show the detected zone, group and content" },
 }
 
+-- Retail only: Forever has no teammates' specs or talents to summarize.
+if not addon.IsForever then
+    table.insert(addon.SlashCommands, #addon.SlashCommands, { "comp", "Summarize what your group can do, for group filters" })
+end
+
 -- Author testing and debugging commands. They still work, but /bosun cmd
 -- leaves them out (see README for their use).
 addon.HiddenSlashCommands = {
     log = true, debug = true, feasibility = true, securestatus = true,
-    chattest = true, bossprobe = true, runprobe = true, preview = true,
+    chattest = true, bossprobe = true, runprobe = true, manaprobe = true, preview = true,
 }
 
 function addon.PrintSlashCommands()
@@ -29,6 +37,41 @@ function addon.PrintSlashCommands()
     for _, entry in ipairs(addon.SlashCommands) do
         local usage = entry[1] == "" and "/bosun" or "/bosun " .. entry[1]
         print("  |cffffd100" .. usage .. "|r — " .. entry[2])
+    end
+end
+
+-- The collections at the cursor, for /bosun open and the key binding.
+function addon.OpenCollectionMenu()
+    local window = addon.window
+    if window and not window:OpenCollectionMenu() then
+        addon.Print("no collections yet: tick \"Collections (open by hand)\" in a group's Show in menu")
+    end
+end
+
+-- /bosun open: a menu of the collections, or the one whose name matches the
+-- text: exactly, else by its start, else anywhere in it.
+local function openCollection(window, text)
+    text = text:match("^%s*(.-)%s*$")
+    local wanted = text:lower()
+    if wanted == "auto" then window:SetManualScope("auto"); return end
+    if wanted == "" then addon.OpenCollectionMenu(); return end
+    local exact, prefix, inside = {}, {}, {}
+    for _, group in ipairs(window:Collections()) do
+        local name = group.name:lower()
+        local at = name:find(wanted, 1, true)
+        if name == wanted then exact[#exact + 1] = group end
+        if at == 1 then prefix[#prefix + 1] = group end
+        if at then inside[#inside + 1] = group end
+    end
+    local matches = #exact > 0 and exact or #prefix > 0 and prefix or inside
+    if #matches == 1 then
+        window:SetManualScope("collection:" .. matches[1].id)
+    elseif #matches == 0 then
+        addon.Print("no collection matches \"" .. text:gsub("[|%c]", "") .. "\"")
+    else
+        local names = {}
+        for index, group in ipairs(matches) do names[index] = group.name end
+        addon.Print("several collections match: " .. table.concat(names, ", "))
     end
 end
 
@@ -52,6 +95,8 @@ SlashCmdList.BOSUN = function(input)
     if command == "lock" then window:SetLocked(true)
     elseif command == "unlock" then window:SetLocked(false)
     elseif command == "reset" then addon.ResetWindowPosition(window)
+    elseif command == "open" then openCollection(window, rest)
+    elseif command == "comp" and not addon.IsForever then addon.GroupInfo.PrintSummary()
     elseif command == "where" then addon.PrintWhere()
     elseif command == "resetusage" then Core.UsageState.reset(window.character); window:UpdateUsageDots(); addon.Print("usage indicators reset")
     elseif command == "log" then
@@ -96,15 +141,12 @@ SlashCmdList.BOSUN = function(input)
         end
         if addon.OpenTestMode then addon.OpenTestMode(instanceID) end
     elseif command == "show" or command == "hide" then
-        -- The window holds secure buttons, so it cannot be shown or hidden
-        -- in combat; the choice is applied when combat ends.
-        window.manualShown = command == "show"
-        if InCombatLockdown() then
-            window.pendingShown = command == "show"
-            window.combatNote:Show()
-        else
-            window:ApplyManualShown(command == "show")
-        end
+        window:SetPanelShown(command == "show")
+    elseif command == "toggle" then window:TogglePanel()
+    elseif command == "minimap" then
+        local hide = not addon.Launcher.Settings().hide
+        addon.Launcher.SetHidden(hide)
+        addon.Print(hide and "minimap button hidden; /bosun minimap brings it back" or "minimap button shown")
     else
         local shown = command:gsub("[|%c]", ""):sub(1, 40)
         addon.Print("unknown command \"" .. shown .. "\" — /bosun cmd lists the commands")

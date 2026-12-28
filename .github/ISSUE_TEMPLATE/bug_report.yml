@@ -1,0 +1,42 @@
+name: Bug report
+description: Something in Bosun doesn't work as it should
+labels: [bug]
+body:
+  - type: dropdown
+    id: game
+    attributes:
+      label: Game
+      options: [Retail, WoW Forever]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Bosun version
+      description: Shown in the game's AddOns list.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we make it happen again?
+      description: Include where you were (dungeon, raid, open world), and whether you were in combat or in a Mythic+ key.
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Error text
+      description: Copy it from BugSack or the game's error window, if there was one. Remove character names you don't want to share.
+      render: text
+  - type: input
+    id: addons
+    attributes:
+      label: Other addons that might matter
+      description: For example ElvUI, or another chat or boss addon.

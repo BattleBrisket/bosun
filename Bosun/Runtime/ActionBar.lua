@@ -61,11 +61,30 @@ local function forget(uid, saved, info, placements)
 end
 
 local function characterSpecKey()
-    local name, realm = UnitFullName("player")
-    name = name or UnitName("player") or "Unknown"
-    realm = realm or GetRealmName() or "Unknown"
-    local specialization = GetSpecialization and GetSpecialization()
-    local specID = specialization and GetSpecializationInfo and GetSpecializationInfo(specialization) or nil
+    local name, realm
+    if addon.IsForever then
+        name = addon.FullPlayerName("player")
+        realm = addon.RealmName()
+        name, realm = name or "Unknown", realm or "Unknown"
+    else
+        name, realm = UnitFullName("player")
+        name = name or UnitName("player") or "Unknown"
+        realm = realm or GetRealmName() or "Unknown"
+    end
+    local specialization, specID
+    if addon.IsForever then
+        if type(GetSpecialization) == "function" then
+            local ok, value = pcall(GetSpecialization)
+            if ok and not addon.IsSecret(value) and type(value) == "number" then specialization = value end
+        end
+        if specialization and type(GetSpecializationInfo) == "function" then
+            local ok, value = pcall(GetSpecializationInfo, specialization)
+            if ok and not addon.IsSecret(value) and type(value) == "number" then specID = value end
+        end
+    else
+        specialization = GetSpecialization and GetSpecialization()
+        specID = specialization and GetSpecializationInfo and GetSpecializationInfo(specialization) or nil
+    end
     return name .. "-" .. realm .. "#" .. tostring(specID or 0)
 end
 
@@ -151,12 +170,12 @@ local function createButton(window, message)
             return false
         end
         own:Show()
-        own:RegisterAutoHide(tonumber(self:GetAttribute("bosun-cooldown-seconds")) or 10)
+        own:RegisterAutoHide(tonumber(self:GetAttribute("bosun-cooldown-seconds")) or 4)
         interval:ClearAllPoints()
         interval:SetPoint("TOPLEFT", self, "TOPLEFT")
         interval:SetPoint("BOTTOMRIGHT", self, "BOTTOMRIGHT")
         interval:Show()
-        interval:RegisterAutoHide(tonumber(self:GetAttribute("bosun-interval-seconds")) or 1)
+        interval:RegisterAutoHide(tonumber(self:GetAttribute("bosun-interval-seconds")) or 0.7)
         self:CallMethod("BosunKeyAccepted")
     ]]
     SecureHandlerWrapScript(button, "OnClick", window.cooldownHeader, cooldownPreBody)
@@ -399,9 +418,9 @@ events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("PLAYER_REGEN_ENABLED")
 events:RegisterEvent("ACTIONBAR_SLOT_CHANGED")
 events:RegisterEvent("PLAYER_ENTERING_WORLD")
-events:RegisterEvent("PLAYER_SPECIALIZATION_CHANGED")
+addon.RegisterEventSafe(events, "PLAYER_SPECIALIZATION_CHANGED")
 events:RegisterEvent("UPDATE_MACROS")
-pcall(events.RegisterEvent, events, "ACTIVE_PLAYER_SPECIALIZATION_CHANGED")
+addon.RegisterEventSafe(events, "ACTIVE_PLAYER_SPECIALIZATION_CHANGED")
 -- Bars fire ACTIONBAR_SLOT_CHANGED once per slot (about 180 at login or a
 -- spec swap): update the key buttons once, on the next frame.
 local updateQueued = false

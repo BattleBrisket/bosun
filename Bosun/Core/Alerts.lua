@@ -6,7 +6,7 @@ local Schema = type(addon) == "table" and addon.Core and addon.Core.Schema or re
 local CONTENT_TYPES = { "dungeon", "raid", "delve", "scenario", "battleground", "arena", "world" }
 local OUTLINES = { [""] = true, OUTLINE = true, THICKOUTLINE = true, MONOCHROME = true, ["MONOCHROME,OUTLINE"] = true }
 local TEXT_ALIGNS = { LEFT = true, CENTER = true }
-local ENTRY_ANIMATIONS = { slide = true, grow = true, none = true }
+local ENTRY_ANIMATIONS = { slide = true, grow = true, fade = true, none = true }
 local GROW_DIRECTIONS = { down = true, up = true }
 local POINTS = {
   CENTER = true,
@@ -75,6 +75,8 @@ function Alerts.normalizeStyle(value)
   local textColorModes = { single = true, teammate = true }
   value.textColorMode = textColorModes[value.textColorMode] and value.textColorMode or "chat"
   value.fontColor = color(value.fontColor, { 1, 1, 1, 1 })
+  -- Whether this style shows my own messages, and in my color.
+  value.showOwn = value.showOwn ~= false
   value.ownColorEnabled = value.ownColorEnabled ~= false
   value.ownColor = color(value.ownColor, { .55, .8, 1, 1 })
   -- Left of the message: the sender's name, their role icon, or nothing.
@@ -110,6 +112,29 @@ function Alerts.normalizeStyle(value)
   return value
 end
 
+-- The styles a new install starts with. Ordinary styles: they can be
+-- renamed, edited and deleted. No font is stored (the game default), since a
+-- chosen font file may not exist on another install. Positions suit a
+-- standard 768-unit-high UI.
+function Alerts.defaultStyles()
+  local function common(style)
+    style.fontSize, style.fontOutline = 30, "THICKOUTLINE"
+    style.textColorMode, style.ownColorEnabled = "chat", true
+    style.senderDisplay, style.nameWidth = "role", 90
+    style.duration, style.fade, style.maxAlerts = 5, .5, 5
+    style.entryAnimation, style.point, style.width = "slide", "BOTTOM", 650
+    style.soundEnabled, style.sound, style.soundOwn = true, "bosun:ping", false
+    return Alerts.normalizeStyle(style)
+  end
+  -- Big centred calls near the top of the screen, newest at the top.
+  local crowsNest = common({ name = "Crow's Nest", textAlign = "CENTER", growDirection = "down",
+    centerX = true, x = 0, y = 700 })
+  -- A running feed on the left, growing up like chat.
+  local shipsLog = common({ name = "Ship's Log", textAlign = "LEFT", growDirection = "up",
+    x = -350, y = 500 })
+  return { crowsNest, shipsLog }
+end
+
 function Alerts.validSound(value)
   return validSound(value)
 end
@@ -140,8 +165,8 @@ function Alerts.styleFor(settings, info)
   return Alerts.styleByUID(settings, uid) or first
 end
 
--- Kept separate from layout settings: alert preferences are account-wide and
--- are intentionally never imported with a layout.
+-- Kept separate from layout settings: alert preferences are shared or a
+-- layout's own copy (Layouts.alertsOwner), and never imported with a layout.
 function Alerts.normalize(value)
   value = type(value) == "table" and value or {}
   value.enabled = value.enabled == true
@@ -155,11 +180,28 @@ function Alerts.normalize(value)
   value.soloWorld = value.soloWorld == true
   value.soloWorldWhispers = value.soloWorldWhispers == true
   value.soloWorldGeneral = nil
-  value.showOwn = value.showOwn ~= false
+  -- "Show my own messages" used to be account-wide; each style now has its
+  -- own. An old choice carries over to every style that has none yet.
+  local legacyShowOwn = value.showOwn
+  value.showOwn = nil
+  if type(legacyShowOwn) == "boolean" and type(value.styles) == "table" then
+    for _, style in ipairs(value.styles) do
+      if type(style) == "table" and style.showOwn == nil then style.showOwn = legacyShowOwn end
+    end
+  end
   if type(value.styles) ~= "table" or #value.styles == 0 then
-    local style = { name = "Default" }
-    for _, key in ipairs(STYLE_FIELDS) do style[key] = value[key] end
-    value.styles = { Alerts.normalizeStyle(style) }
+    local legacy = false
+    for _, key in ipairs(STYLE_FIELDS) do legacy = legacy or value[key] ~= nil end
+    if legacy then
+      -- Settings from before styles existed become one style.
+      local style = { name = "Default" }
+      for _, key in ipairs(STYLE_FIELDS) do style[key] = value[key] end
+      value.styles = { Alerts.normalizeStyle(style) }
+    else
+      -- A new install: Crow's Nest everywhere, Ship's Log for raids.
+      value.styles = Alerts.defaultStyles()
+      value.content.raid.style = value.styles[2].uid
+    end
   else
     local styles = value.styles
     local seen = {}
@@ -213,7 +255,11 @@ end
 -- separate avoids rebuilding color tables for every chat event.
 function Alerts.shouldShowNormalized(event, info, settings)
   info = type(info) == "table" and info or {}
-  if not settings.enabled or (info.own == true and not settings.showOwn) then return false end
+  if not settings.enabled then return false end
+  if info.own == true then
+    local style = Alerts.styleFor(settings, info)
+    if not (style and style.showOwn) then return false end
+  end
   local kind = info.contentType
   if kind == nil or not settings.content[kind] then kind = "world" end
   local context = { inGroup = info.inGroup == true, instanceGroup = info.instanceGroup == true, raid = info.raid == true }

@@ -5,7 +5,6 @@ local _, addon = ...
 -- raid plus the current Mythic+ season; the static rows below are verified
 -- offline fallbacks. `challenge:*` and `name:*` rows are legacy IDs from
 -- earlier versions, kept only so saved scopes can be migrated.
--- See docs/INSTANCE-CATALOG-SOURCES.md.
 local all = {
   { id="challenge:588", challengeMapID=588, name="Altar of Fangs", season="Midnight-2", contentType="dungeon", legacy=true },
   { id="challenge:587", challengeMapID=587, name="Murder Row", season="Midnight-2", contentType="dungeon", legacy=true },
@@ -31,13 +30,22 @@ local all = {
   { id="category:arena", name="Arena", contentType="arena" },
   { id="category:world", name="Open world (outside instances)", contentType="world" },
 }
+if type(addon) == "table" and addon.IsForever then all = {} end
 local byID, byInstanceID, byUIMapID, legacyByID = {}, {}, {}, {}
 
 -- GetInstanceInfo reports "none" (or nil early in loading) outside instances.
 local fallback = { party="dungeon", raid="raid", scenario="scenario", pvp="battleground", arena="arena", none="world" }
 local Catalog = { all=all, byID=byID }
 
-function Catalog.get(id) return byID[id] end
+function Catalog.get(id)
+  if type(addon) == "table" and addon.IsForever and addon.IsSecret(id) then return nil end
+  local item = byID[id]
+  if not item and type(addon) == "table" and addon.IsForever and addon.ForeverCatalog then
+    local resolved = addon.ForeverCatalog.resolve(id)
+    item = resolved and byID[resolved]
+  end
+  return item
+end
 
 -- Legacy IDs are only used to migrate saved scopes; they are never listed.
 function Catalog.getLegacy(id) return legacyByID[id] end
@@ -67,7 +75,14 @@ do
   end
 end
 
+function Catalog.remove(item)
+  if byID[item.id] == item then byID[item.id] = nil end
+  if item.instanceID and byInstanceID[item.instanceID] == item then byInstanceID[item.instanceID] = nil end
+  for index, value in ipairs(all) do if value == item then table.remove(all, index); break end end
+end
+
 function Catalog.instanceKey(instanceID) return "instance:" .. tostring(instanceID) end
+function Catalog.forInstanceID(instanceID) return byInstanceID[instanceID] end
 
 -- PvP maps are not in the Encounter Journal, so the ones in the current
 -- rotation are listed by instance map ID (check one in game with
@@ -130,7 +145,7 @@ function Catalog.pvpLists()
 end
 
 -- Register the static PvP rows at load so runtime detection knows them.
-for contentType, rows in pairs(PVP_MAPS) do
+for contentType, rows in pairs((type(addon) == "table" and addon.IsForever) and {} or PVP_MAPS) do
   for _, row in ipairs(rows) do
     Catalog.add({ id=Catalog.instanceKey(row[1]), instanceID=row[1], name=row[2], contentType=contentType, pvp=true })
   end
@@ -139,7 +154,8 @@ end
 -- Display name for any scope ID. Instances missing from the journal still
 -- get the game's own zone name for their instance ID.
 function Catalog.nameFor(id)
-  local item = byID[id]
+  if type(addon) == "table" and addon.IsForever and addon.IsSecret(id) then return "Unknown instance" end
+  local item = Catalog.get(id)
   if item then return item.name end
   local instanceID = type(id) == "string" and tonumber(id:match("^instance:(%d+)$"))
   local zone = instanceID and GetRealZoneText and GetRealZoneText(instanceID)
@@ -151,12 +167,26 @@ end
 -- instance ID, even when the catalog has no name for it yet. Outside
 -- instances the continent's ID is ignored, so the open world is never
 -- mistaken for a journal entry that shares its map ID.
-function Catalog.classify(instanceID, uiMapID, instanceType)
+function Catalog.classify(instanceID, uiMapID, instanceType, instanceName)
+  if type(addon) == "table" and addon.IsForever then
+    if addon.IsSecret(instanceID) then instanceID = nil end
+    if addon.IsSecret(uiMapID) then uiMapID = nil end
+    if addon.IsSecret(instanceType) then instanceType = nil end
+    if addon.IsSecret(instanceName) then instanceName = nil end
+  end
+  -- Forever's name matching uses the English dungeon list for both types.
+  if type(addon) == "table" and addon.IsForever and addon.ForeverCatalog and (instanceType == "party" or instanceType == "scenario") then
+    local item = addon.ForeverCatalog.learn(instanceName, instanceID)
+    if item then return item end
+  end
   local contentType = fallback[instanceType or "none"]
   if instanceType == nil or instanceType == "none" then
     return contentType and { contentType=contentType, discovered=true }
   end
   local known = byInstanceID[tonumber(instanceID)] or byUIMapID[tonumber(uiMapID)]
+  if not known and type(addon) == "table" and addon.IsForever and addon.ForeverCatalog then
+    known = addon.ForeverCatalog.forExpectedID(tonumber(instanceID))
+  end
   if known then return known end
   if tonumber(instanceID) then
     return { id=Catalog.instanceKey(tonumber(instanceID)), instanceID=tonumber(instanceID), contentType=contentType, discovered=true }

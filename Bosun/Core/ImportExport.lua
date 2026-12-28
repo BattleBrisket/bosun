@@ -55,8 +55,15 @@ local function safeText(value, limit)
   return value
 end
 
-local function sanitizeEntry(value)
+local function sanitizeEntry(value, party)
   if type(value) ~= "table" then return nil end
+  if value.dps ~= nil then
+    if not party or (value.dps ~= "caster" and value.dps ~= "melee")
+      or (value.state ~= "any" and value.state ~= "only")
+      or value.classID ~= nil or value.specID ~= nil or value.group ~= nil
+      or value.cc ~= nil or value.dispel ~= nil then return nil end
+    return { dps = value.dps, state = value.state }
+  end
   if value.classID ~= nil then
     if not finite(value.classID) or value.group ~= nil or value.cc ~= nil or value.dispel ~= nil then return nil end
     if value.specID ~= nil and not finite(value.specID) then return nil end
@@ -89,13 +96,13 @@ local function sanitizeList(value, check)
   return result
 end
 
-local function sanitizeEntries(value)
+local function sanitizeEntries(value, party)
   if value == nil then return nil end
   local size = listSize(value, 100)
   if not size then return nil, "invalid filters" end
   local result = {}
   for index = 1, size do
-    result[index] = sanitizeEntry(value[index])
+    result[index] = sanitizeEntry(value[index], party)
     if not result[index] then return nil, "invalid filters" end
   end
   return result
@@ -109,10 +116,16 @@ local function sanitizeFilters(value)
   result.specs = sanitizeList(value.specs, finite)
   result.roles = sanitizeList(value.roles, function(item) return stringAtMost(item, 32) ~= nil end)
   result.me = sanitizeEntries(value.me)
-  result.party = sanitizeEntries(value.party)
+  result.party = sanitizeEntries(value.party, true)
   for _, key in ipairs({ "classes", "specs", "roles", "me", "party" }) do
     if value[key] ~= nil and not result[key] then return nil, "invalid filters" end
   end
+  if value.partyMatch ~= nil and value.partyMatch ~= "all" and value.partyMatch ~= "any" then
+    return nil, "invalid filters"
+  end
+  if value.partyMatch == "all" then result.partyMatch = "all" end
+  if value.hideInMythicPlus ~= nil and type(value.hideInMythicPlus) ~= "boolean" then return nil, "invalid filters" end
+  if value.hideInMythicPlus then result.hideInMythicPlus = true end
   return result
 end
 
@@ -150,6 +163,7 @@ end
 local function sanitizeGroup(value)
   if type(value) ~= "table" or not validUID(value.uid) then return nil, "invalid group" end
   if not safeText(value.name, 160) then return nil, "invalid group" end
+  if value.manual ~= nil and type(value.manual) ~= "boolean" then return nil, "invalid group" end
   -- Match Schema/Alerts: strip markup/control pipes and count whole UTF-8
   -- characters so a 40-character localized group name is not split.
   local name = value.name:gsub("[%c|]", ""):match("^%s*(.-)%s*$")
@@ -171,7 +185,7 @@ local function sanitizeGroup(value)
     if (type(key) == "string" and item == true) or type(key) == "number" then contentTypes[contentType] = true end
   end
   if next(contentTypes) == nil then return nil, "invalid group content types" end
-  return { uid = value.uid, name = name, contentTypes = contentTypes }
+  return { uid = value.uid, name = name, contentTypes = contentTypes, manual = value.manual or nil }
 end
 
 local function sanitizeMessage(value)
@@ -235,14 +249,14 @@ end
 local ALERT_CONTENT_TYPES = { "dungeon", "raid", "delve", "scenario", "battleground", "arena", "world" }
 local ALERT_OUTLINES = { [""] = true, OUTLINE = true, THICKOUTLINE = true, MONOCHROME = true, ["MONOCHROME,OUTLINE"] = true }
 local ALERT_ALIGNS = { LEFT = true, CENTER = true }
-local ALERT_ANIMATIONS = { slide = true, grow = true, none = true }
+local ALERT_ANIMATIONS = { slide = true, grow = true, fade = true, none = true }
 local ALERT_SENDER_DISPLAYS = { name = true, role = true, none = true }
 local ALERT_GROW_DIRECTIONS = { down = true, up = true }
 local ALERT_STYLE_FIELDS = {
   "uid", "name", "font", "fontSize", "fontOutline", "textColorMode", "fontColor", "ownColorEnabled", "ownColor", "showSender",
   "senderDisplay", "nameWidth", "duration", "fade", "maxAlerts", "flash", "flashColor", "flashTime", "point", "x", "y", "centerX",
   "centerY", "width", "height", "growDirection",
-  "textAlign", "entryAnimation", "soundEnabled", "sound", "soundOwn",
+  "textAlign", "entryAnimation", "soundEnabled", "sound", "soundOwn", "showOwn",
 }
 
 local function validColor(value)
@@ -284,7 +298,7 @@ local function sanitizeAlertStyle(value)
   for _, key in ipairs({ "fontSize", "nameWidth", "duration", "fade", "maxAlerts", "flashTime", "x", "y", "width", "height" }) do
     if value[key] ~= nil and not validAlertNumber(value[key]) then return nil, "invalid alert number" end
   end
-  for _, key in ipairs({ "ownColorEnabled", "showSender", "flash", "soundEnabled", "soundOwn", "centerX", "centerY" }) do
+  for _, key in ipairs({ "ownColorEnabled", "showSender", "flash", "soundEnabled", "soundOwn", "centerX", "centerY", "showOwn" }) do
     if value[key] ~= nil and type(value[key]) ~= "boolean" then return nil, "invalid alert flag" end
   end
   if value.point ~= nil and not Alerts.validPoint(value.point) then
@@ -300,8 +314,10 @@ end
 local function sanitizeAlertSettings(value)
   if type(value) ~= "table" then return nil, "invalid alert settings" end
   if value.enabled ~= nil and type(value.enabled) ~= "boolean" then return nil, "invalid alert settings" end
+  -- Older exports carry an account-wide showOwn; it now belongs to each
+  -- style, so it is checked but not applied.
   if value.showOwn ~= nil and type(value.showOwn) ~= "boolean" then return nil, "invalid alert settings" end
-  local result = { enabled = value.enabled == true, showOwn = value.showOwn ~= false, content = {} }
+  local result = { enabled = value.enabled == true, content = {} }
   if value.content ~= nil and type(value.content) ~= "table" then return nil, "invalid alert content" end
   for _, kind in ipairs(ALERT_CONTENT_TYPES) do
     local source = value.content and value.content[kind]
@@ -543,6 +559,7 @@ function Transfer.export(bundle)
     return nil, "nothing to export"
   end
   local payload = { v = Transfer.VERSION, name = name }
+  if bundle.game == "retail" or bundle.game == "forever" then payload.game = bundle.game end
   if bundle.messages ~= nil then
     local size = listSize(bundle.messages, Transfer.MAX_MESSAGES)
     if not size then return nil, "invalid message selection" end
@@ -623,6 +640,7 @@ local function decode(text)
   end
   local named = safeText(payload.name, 1024) and charactersAtMost(payload.name, 64)
   local result = { version = Transfer.VERSION, name = named and payload.name or "Imported callouts", messages = {} }
+  if payload.game == "retail" or payload.game == "forever" then result.game = payload.game end
   if payload.messages ~= nil then
     local size = listSize(payload.messages, Transfer.MAX_MESSAGES)
     if not size then return nil, "invalid messages" end
@@ -687,16 +705,20 @@ local function plan(bundle, context)
     end
     return true
   end
+  -- Groups are the same kind only when both or neither open by hand.
+  local function sameKind(group, types, manual)
+    return sameTypes(group.contentTypes, types) and (group.manual == true) == (manual == true)
+  end
   -- A group made for the import (or reused when one by that name already
   -- shows in exactly those places).
-  local function groupFor(placeholder, name, types)
+  local function groupFor(placeholder, name, types, manual)
     if result.groupCreates[placeholder] then return placeholder end
     local existing = byName[name:lower()]
-    if existing and existing.contentTypes and sameTypes(existing.contentTypes, types) then return existing.id end
+    if existing and existing.contentTypes and sameKind(existing, types, manual) then return existing.id end
     name = Schema.uniqueName(name, byName)
-    result.groupCreates[placeholder] = { uid = Schema.newUID(), name = name, contentTypes = types }
+    result.groupCreates[placeholder] = { uid = Schema.newUID(), name = name, contentTypes = types, manual = manual }
     result.groupCreateOrder[#result.groupCreateOrder + 1] = placeholder
-    byName[name:lower()] = { id = placeholder, name = name, contentTypes = types }
+    byName[name:lower()] = { id = placeholder, name = name, contentTypes = types, manual = manual }
     return placeholder
   end
   local function resolveGroup(scope)
@@ -712,7 +734,7 @@ local function plan(bundle, context)
       end
       if #keyParts > 0 and not sameTypes(both, incoming.contentTypes) then
         scope.group = groupFor("import-split:" .. incoming.uid .. ":" .. table.concat(keyParts, ","),
-          Schema.splitName(incoming.name, both), both)
+          Schema.splitName(incoming.name, both), both, incoming.manual)
         scope.contentTypes = nil
         scope.groupUID = nil
         return
@@ -721,7 +743,7 @@ local function plan(bundle, context)
     local existing = scope.groupUID and byUID[scope.groupUID]
     if not existing and incoming then
       local byNameMatch = byName[incoming.name:lower()]
-      if byNameMatch and sameTypes(byNameMatch.contentTypes, incoming.contentTypes) then existing = byNameMatch end
+      if byNameMatch and sameKind(byNameMatch, incoming.contentTypes, incoming.manual) then existing = byNameMatch end
     end
     if existing then
       scope.group = existing.id
@@ -731,7 +753,7 @@ local function plan(bundle, context)
       if not result.groupCreates[placeholder] then
         result.groupCreates[placeholder] = incoming
         result.groupCreateOrder[#result.groupCreateOrder + 1] = placeholder
-        byName[incoming.name:lower()] = { id = placeholder, name = incoming.name, contentTypes = incoming.contentTypes }
+        byName[incoming.name:lower()] = { id = placeholder, name = incoming.name, contentTypes = incoming.contentTypes, manual = incoming.manual }
       end
     else
       -- An old export: known types in canonical order; none means everywhere.
@@ -747,7 +769,7 @@ local function plan(bundle, context)
       for _, contentType in ipairs(keyParts) do types[contentType] = true end
       local key = table.concat(keyParts, ",")
       for _, group in ipairs(localGroups) do
-        if type(group) == "table" and sameTypes(group.contentTypes, types) then existing = group; break end
+        if type(group) == "table" and sameKind(group, types, nil) then existing = group; break end
       end
       if existing then
         scope.group = existing.id
@@ -854,7 +876,8 @@ local function applyGroups(plan, groups, createID)
       local uid = incoming.uid
       if not id then return nil, "could not create group identity" end
       groupIDs[placeholder] = id
-      groups[#groups + 1] = { id = id, uid = uid, name = incoming.name, contentTypes = copy(incoming.contentTypes), order = #groups }
+      groups[#groups + 1] = { id = id, uid = uid, name = incoming.name, contentTypes = copy(incoming.contentTypes),
+        manual = incoming.manual, order = #groups }
     end
   end
   return groupIDs
@@ -896,7 +919,11 @@ local function applyAlerts(plan, context, result, createUID)
         local incoming, errorMessage = sanitizeAlertStyle(item.incoming)
         if not incoming then return nil, errorMessage end
         local target = item.existing and item.existing.uid
-        if item.action == "update" then
+        local action = item.action
+        -- The layout, and with it the styles in use, may have changed since
+        -- the preview: a style that is no longer there is added.
+        if action == "update" and not Alerts.styleByUID(alerts, target) then action = "import" end
+        if action == "update" then
           for index, style in ipairs(alerts.styles) do
             if style.uid == target then
               incoming.point = style.point
@@ -911,16 +938,16 @@ local function applyAlerts(plan, context, result, createUID)
           end
           styleMap[incoming.uid] = target
           result.updated = result.updated + 1
-        elseif item.action == "import" or item.action == "copy" then
+        elseif action == "import" or action == "copy" then
           local sourceUID = incoming.uid
-          incoming.uid = uniqueStyleUID(item.action == "copy" and nil or incoming.uid)
+          incoming.uid = uniqueStyleUID(action == "copy" and nil or incoming.uid)
           if not incoming.uid then return nil, "could not create alert style identity" end
           if #alerts.styles >= 50 then return nil, "too many alert styles (maximum 50)" end
           alerts.styles[#alerts.styles + 1] = incoming
           styleMap[sourceUID] = incoming.uid
           result.added = result.added + 1
-          if item.action == "copy" then result.copied = result.copied + 1 end
-        elseif item.action == "skip" then
+          if action == "copy" then result.copied = result.copied + 1 end
+        elseif action == "skip" then
           styleMap[incoming.uid] = target or incoming.uid
         end
       end
@@ -984,7 +1011,12 @@ function Transfer.apply(plan, context, newID, newUID)
       -- Alert data is applied above so style references can be remapped together.
     elseif not incoming then return nil, errorMessage
     elseif item.kind == "layout" then
-      if item.action == "update" then incoming.id, incoming.uid = item.existing.id, item.existing.uid; layouts[incoming.id] = incoming; result.updated = result.updated + 1
+      if item.action == "update" then
+        incoming.id, incoming.uid = item.existing.id, item.existing.uid
+        -- The layout keeps its own alert settings; imports never carry any.
+        local before = layouts[incoming.id] or {}
+        incoming.alerts, incoming.ownAlerts = before.alerts, before.ownAlerts
+        layouts[incoming.id] = incoming; result.updated = result.updated + 1
       else
         incoming.id = createID("layout"); incoming.uid = uniqueUID(item.action == "copy" and nil or incoming.uid)
         if not incoming.id or not incoming.uid then return nil, "could not create layout identity" end

@@ -45,6 +45,7 @@ function Seed.apply(db, createID, catalog)
   for _, group in ipairs(db.groups) do
     local types = type(group) == "table" and group.contentTypes or {}
     local same = type(group) == "table" and type(group.name) == "string" and group.name:lower() == "global"
+      and not group.manual
     for _, contentType in ipairs(Schema.CONTENT_TYPES) do
       local wanted = false
       for _, pve in ipairs(PVE) do if pve == contentType then wanted = true end end
@@ -75,7 +76,7 @@ function Seed.apply(db, createID, catalog)
   for index, item in ipairs(samples) do add(item[1], item[2], { kind = "global", group = global.id }, index) end
   for _, instance in ipairs((catalog or {}).all or {}) do
     -- Only current-season instances get a test callout; categories and legacy rows do not.
-    local current = instance.currentSeason or instance.season == "Midnight-2"
+    local current = not (type(addon) == "table" and addon.IsForever) and (instance.currentSeason or instance.season == "Midnight-2")
     if instance.id and current and not instance.legacy and instance.id:match("^instance:") then add("Test callout", "This is a test — " .. instance.name .. ".", {kind="instance",instanceID=instance.id}) end
   end
   db.seedVersion = Seed.VERSION; return true

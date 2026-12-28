@@ -274,13 +274,13 @@ local RECORDED = {
 }
 
 local events = CreateFrame("Frame")
-for _, event in ipairs(ALWAYS) do events:RegisterEvent(event) end
+for _, event in ipairs(ALWAYS) do addon.RegisterEventSafe(events, event) end
 
 local function setRecording(on)
     recording = on
     platesSeen, plateLines = {}, 0
     for _, event in ipairs(RECORDED) do
-        if on then events:RegisterEvent(event) else events:UnregisterEvent(event) end
+        if on then addon.RegisterEventSafe(events, event) else events:UnregisterEvent(event) end
     end
 end
 

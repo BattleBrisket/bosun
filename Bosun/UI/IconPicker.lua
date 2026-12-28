@@ -17,17 +17,20 @@ local MAX_RESULTS = 900
 
 -- Spell name index ---------------------------------------------------------
 
-local index = { names = {}, labels = {}, icons = {}, done = false, building = false, scanned = 0 }
+local index = { names = {}, labels = {}, icons = {}, ids = {}, done = false, building = false, scanned = 0 }
+local SpellIndex = {}
+addon.SpellIndex = SpellIndex
 
 -- The finished index is kept in its own saved variable so reloads don't
 -- rescan. It is rebuilt when the game build changes (new spells and icons)
 -- and after CACHE_MAX_AGE regardless.
-local CACHE_VERSION = 1
+local CACHE_VERSION = 2
 local CACHE_MAX_AGE = 14 * 24 * 60 * 60
 local CHUNK_ENTRIES = 20000
 
 local function gameBuild()
-    local _, build = GetBuildInfo()
+    local ok, _, build = pcall(GetBuildInfo)
+    if not ok or addon.IsSecret(build) or (type(build) ~= "string" and type(build) ~= "number") then return "" end
     return tostring(build)
 end
 
@@ -38,18 +41,29 @@ local function loadCache()
         or type(cache.chunks) ~= "table" then
         return false
     end
-    local names, labels, icons = {}, {}, {}
+    local names, labels, icons, ids = {}, {}, {}, {}
     for _, chunk in pairs(cache.chunks) do
         if type(chunk) ~= "string" then return false end
     end
     for _, chunk in ipairs(cache.chunks) do
-        for icon, name in chunk:gmatch("([^\t\n]+)\t([^\n]+)") do
+        for line in (chunk .. "\n"):gmatch("([^\n]*)\n") do
+            local icon, name, idList = line:match("^([^\t]+)\t([^\t]+)\t([^\t]*)$")
+            if not icon or not name then return false end
+            local spellIDs = {}
+            if idList ~= "" then
+                if not idList:match("^%d[%d,]*%d$") and not idList:match("^%d+$") then return false end
+                for id in idList:gmatch("%d+") do
+                    local value = tonumber(id)
+                    if not value or value <= 0 or #spellIDs >= 6 then return false end
+                    spellIDs[#spellIDs + 1] = value
+                end
+            end
             local n = #names + 1
-            names[n], labels[n], icons[n] = name:lower(), name, tonumber(icon) or icon
+            names[n], labels[n], icons[n], ids[n] = name:lower(), name, tonumber(icon) or icon, spellIDs
         end
     end
     if #names == 0 then return false end
-    index.names, index.labels, index.icons = names, labels, icons
+    index.names, index.labels, index.icons, index.ids = names, labels, icons, ids
     index.done, index.scanned = true, MAX_SPELL_ID
     return true
 end
@@ -57,7 +71,7 @@ end
 local function saveCache()
     local chunks, lines = {}, {}
     for i = 1, #index.labels do
-        lines[#lines + 1] = tostring(index.icons[i]) .. "\t" .. index.labels[i]:gsub("[\t\n]", " ")
+        lines[#lines + 1] = tostring(index.icons[i]) .. "\t" .. index.labels[i]:gsub("[\t\n]", " ") .. "\t" .. table.concat(index.ids[i] or {}, ",")
         if #lines >= CHUNK_ENTRIES then chunks[#chunks + 1] = table.concat(lines, "\n"); lines = {} end
     end
     if #lines > 0 then chunks[#chunks + 1] = table.concat(lines, "\n") end
@@ -66,46 +80,83 @@ end
 
 -- For the load check.
 Picker.cacheForTests = { index = index, save = saveCache, load = loadCache,
-    reset = function() index.names, index.labels, index.icons, index.done = {}, {}, {}, false end }
+    reset = function() index.names, index.labels, index.icons, index.ids, index.done, index.scanned = {}, {}, {}, {}, false, 0 end }
 
-local function buildIndex(onProgress, onDone)
-    if not index.done then loadCache() end
-    if index.done then onDone(); return end
-    index.onProgress, index.onDone = onProgress, onDone
+local progressListeners, doneListeners = {}, {}
+
+-- Listeners are kept per key (one per picker or panel), so asking again
+-- replaces that caller's callbacks instead of piling up more.
+local anonymousKey = 0
+local function buildIndex(onProgress, onDone, key)
+    if not index.done and not index.building then loadCache() end
+    if index.done then if onDone then onDone() end; return end
+    if key == nil then anonymousKey = anonymousKey + 1; key = "listener" .. anonymousKey end
+    progressListeners[key], doneListeners[key] = onProgress, onDone
     if index.building then return end
     index.building = true
     local seen = {}
     local nextID = 1
+    local getName = C_Spell and C_Spell.GetSpellName or function() end
+    local getTexture = C_Spell and C_Spell.GetSpellTexture or function() end
     local function step()
+        -- Combat gets every frame: wait until it ends.
+        if InCombatLockdown and InCombatLockdown() then C_Timer.After(1, step); return end
         local deadline = debugprofilestop() + SLICE_SECONDS * 1000
         while nextID <= MAX_SPELL_ID and debugprofilestop() < deadline do
-            local name = C_Spell.GetSpellName(nextID)
-            if name and name ~= "" then
-                local icon = C_Spell.GetSpellTexture(nextID)
-                if icon then
+            local ok, name = pcall(getName, nextID)
+            if ok and not addon.IsSecret(name) and type(name) == "string" and name ~= "" then
+                local iconOK, icon = pcall(getTexture, nextID)
+                if iconOK and not addon.IsSecret(icon) and (type(icon) == "number" or type(icon) == "string") then
                     local lower = name:lower()
                     local key = lower .. "\0" .. icon
-                    if not seen[key] then
-                        seen[key] = true
-                        local n = #index.names + 1
-                        index.names[n], index.labels[n], index.icons[n] = lower, name, icon
+                    local n = seen[key]
+                    if not n then
+                        n = #index.names + 1
+                        seen[key] = n
+                        index.names[n], index.labels[n], index.icons[n], index.ids[n] = lower, name, icon, {}
                     end
+                    local ids = index.ids[n]
+                    if #ids < 6 then ids[#ids + 1] = nextID end
                 end
             end
             nextID = nextID + 1
         end
         index.scanned = nextID - 1
         if nextID <= MAX_SPELL_ID then
-            if index.onProgress then index.onProgress(index.scanned / MAX_SPELL_ID) end
+            for _, listener in pairs(progressListeners) do listener(index.scanned / MAX_SPELL_ID) end
             C_Timer.After(0, step)
         else
             seen = nil
             index.done, index.building = true, false
             saveCache()
-            if index.onDone then index.onDone() end
+            local listeners = doneListeners
+            progressListeners, doneListeners = {}, {}
+            for _, listener in pairs(listeners) do listener() end
         end
     end
     step()
+end
+
+SpellIndex.build = buildIndex
+function SpellIndex.progress() return index.scanned / MAX_SPELL_ID end
+function SpellIndex.isDone() return index.done end
+function SpellIndex.isBuilding() return index.building end
+
+function SpellIndex.searchSpells(query, limit)
+    local results = {}
+    if addon.IsSecret(query) or type(query) ~= "string" then return results end
+    query = query:lower()
+    limit = not addon.IsSecret(limit) and type(limit) == "number" and math.max(0, limit) or 200
+    if limit == 0 then return results end
+    for i = 1, #index.names do
+        if index.names[i]:find(query, 1, true) then
+            for _, id in ipairs(index.ids[i] or {}) do
+                results[#results + 1] = { spellID = id, name = index.labels[i], icon = index.icons[i] }
+                if #results >= limit then return results end
+            end
+        end
+    end
+    return results
 end
 
 -- An all-digit query is read both ways: as a spell ID (that spell's icon) and
@@ -113,16 +164,18 @@ end
 -- one is offered as typed.
 local function idMatches(query)
     local icons, labels = {}, {}
-    if type(query) ~= "string" then return icons, labels end
+    if addon.IsSecret(query) or type(query) ~= "string" then return icons, labels end
     local id = #query <= 9 and query:match("^%d+$") and tonumber(query)
     if not id or id == 0 then return icons, labels end
     -- The second return is the spell's own icon when an override replaces it.
-    local icon, original = C_Spell.GetSpellTexture(id)
-    icon = original or icon
+    local ok, icon, original = pcall(C_Spell and C_Spell.GetSpellTexture or function() end, id)
+    if not ok or addon.IsSecret(icon) or (type(icon) ~= "number" and type(icon) ~= "string") then icon = nil end
+    if ok and not addon.IsSecret(original) and (type(original) == "number" or type(original) == "string") then icon = original end
     if icon then
-        local name = C_Spell.GetSpellName(id)
+        local nameOK, name = pcall(C_Spell and C_Spell.GetSpellName or function() end, id)
+        if not nameOK or addon.IsSecret(name) or type(name) ~= "string" or name == "" then name = "Spell" end
         icons[1] = icon
-        labels[icon] = ((name and name ~= "") and name or "Spell") .. " (spell " .. id .. ")"
+        labels[icon] = name .. " (spell " .. id .. ")"
     end
     if icon ~= id then
         icons[#icons + 1] = id
@@ -150,6 +203,7 @@ local function search(query, icons, labels)
 end
 
 Picker.cacheForTests.idMatches, Picker.cacheForTests.search = idMatches, search
+SpellIndex.search = search
 
 -- Browse data --------------------------------------------------------------
 
@@ -207,7 +261,7 @@ function Picker:applySearch()
         local current = strtrim(self.search:GetText() or ""):lower()
         if #current < 2 then return end
         self:setIcons(search(current, idMatches(current)))
-    end)
+    end, "iconPicker")
 end
 
 local function initializeRow(row, data)

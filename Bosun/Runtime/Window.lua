@@ -1,5 +1,7 @@
 local addonName, addon = ...
 local Core = addon.Core
+-- Seconds before the same callout, and before any callout, can be sent again.
+local DEFAULT_COOLDOWN, DEFAULT_INTERVAL = 4, 0.7
 local MAX_ROWS = 100
 local ROW_HEIGHT = 25
 local DEFAULT_WIDTH, MIN_WIDTH, MAX_WIDTH = 330, 170, 600
@@ -7,6 +9,8 @@ local COLLAPSED_HEIGHT = 36
 -- Rows start 32px below the top; the last button keeps a margin above the
 -- bottom border.
 local LIST_TOP, BOTTOM_MARGIN = 32, 7
+-- The panel is never shorter than this, however few or short its buttons.
+local MIN_PANEL_HEIGHT = 57
 
 -- Every menu (and submenu) longer than this scrolls at a capped height, so
 -- long lists such as fonts or instances never run off the screen.
@@ -108,6 +112,9 @@ function addon.FilterIconList(message, size)
         elseif entry.dispel ~= nil then
             local markup, key = dispelIcon(entry, size)
             addMarkup(key, markup)
+        elseif entry.dps ~= nil then
+            local dps = Core.Filters.DPS_TYPES[entry.dps]
+            if dps then addTexture(C_Spell and C_Spell.GetSpellTexture and C_Spell.GetSpellTexture(dps.spellID)) end
         elseif entry.specID then addTexture(specIcon(entry.specID)) else
             local classFile = classFileForID(entry.classID)
             addAtlas(classFile and GetClassAtlas and GetClassAtlas(classFile))
@@ -147,6 +154,10 @@ local function entryIcon(entry, size)
         return icon and textureMarkup(icon, size)
     elseif entry.dispel ~= nil then
         return (dispelIcon(entry, size))
+    elseif entry.dps ~= nil then
+        local dps = Core.Filters.DPS_TYPES[entry.dps]
+        local icon = dps and C_Spell and C_Spell.GetSpellTexture and C_Spell.GetSpellTexture(dps.spellID)
+        return icon and textureMarkup(icon, size)
     elseif entry.specID then
         local icon = specIcon(entry.specID)
         return icon and textureMarkup(icon, size)
@@ -168,7 +179,7 @@ function addon.ActiveFilterIcons(message, context, size)
     local filters = message and message.filters or {}
     size = size or 14
     local parts = {}
-    local me = { { classID = context.classID, specID = context.specID, talents = context.talents } }
+    local me = { { classID = context.classID, specID = context.specID, role = context.role, talents = context.talents } }
     local mine = matchingEntry(filters.me, me)
     if mine then parts[#parts + 1] = entryIcon(mine, size) end
     if not mine and ((filters.classes and #filters.classes > 0) or (filters.specs and #filters.specs > 0)) then
@@ -278,19 +289,76 @@ local function copyTable(value)
 end
 
 function addon.CurrentContentType()
+    if addon.IsForever then
+        local inType, ignored
+        if type(IsInInstance) == "function" then
+            local ok
+            ok, ignored, inType = pcall(IsInInstance)
+            if not ok then inType = nil end
+        end
+        local name, apiType, rawID
+        if type(GetInstanceInfo) == "function" then
+            local ok
+            ok, name, apiType, ignored, ignored, ignored, ignored, ignored, rawID = pcall(GetInstanceInfo)
+            if not ok then name, apiType, rawID = nil, nil, nil end
+        end
+        if addon.IsSecret(name) then name = nil end
+        if addon.IsSecret(inType) then inType = nil end
+        if addon.IsSecret(apiType) then apiType = nil end
+        if addon.IsSecret(rawID) then rawID = nil end
+        local mapID
+        if C_Map and type(C_Map.GetBestMapForUnit) == "function" then
+            local ok, value = pcall(C_Map.GetBestMapForUnit, "player")
+            if ok and not addon.IsSecret(value) then mapID = value end
+        end
+        local item = addon.Catalog.classify(rawID, mapID, apiType or inType, name)
+        return item and item.contentType or nil, rawID, mapID, item and item.id or nil
+    end
     local _, inInstanceType = IsInInstance()
-    local _, apiInstanceType, _, _, _, _, _, rawInstanceID = GetInstanceInfo()
+    local instanceName, apiInstanceType, _, _, _, _, _, rawInstanceID = GetInstanceInfo()
     local instanceType = apiInstanceType or inInstanceType
     local uiMapID = C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player")
     -- GetInstanceInfo's instance ID and C_Map's UI map ID are independent.
     -- The catalog decides whether either has a verified exact mapping.
-    local catalogItem = addon.Catalog.classify(rawInstanceID, uiMapID, instanceType)
+    local catalogItem = addon.Catalog.classify(rawInstanceID, uiMapID, instanceType, instanceName)
     return catalogItem and catalogItem.contentType or nil, rawInstanceID, uiMapID, catalogItem and catalogItem.id or nil
 end
 
 local function currentSpecID()
     local spec = GetSpecialization and GetSpecialization()
-    return spec and select(1, GetSpecializationInfo(spec)) or nil
+    return spec and GetSpecializationInfo and select(1, GetSpecializationInfo(spec)) or nil
+end
+
+local challengeEnded = false
+
+local function mythicPlusActive()
+    if addon.IsForever then return false end
+    local api = C_ChallengeMode
+    if type(api) ~= "table" then return false end
+    local active
+    if type(api.IsChallengeModeActive) == "function" then
+        local ok, value = pcall(api.IsChallengeModeActive)
+        if not ok or addon.IsSecret(value) then return false end
+        active = value == true
+    elseif type(api.GetActiveChallengeMapID) == "function" then
+        local ok, value = pcall(api.GetActiveChallengeMapID)
+        if not ok or addon.IsSecret(value) then return false end
+        active = type(value) == "number" and value > 0
+    end
+    if not active then challengeEnded = false; return false end
+    return not challengeEnded
+end
+
+-- In a raid instance, and whether one of its boss fights is running. The fight
+-- goes on for a player who died and is out of combat.
+local function raidState()
+    if addon.IsForever then return false, false end
+    local ok, _, instanceType = pcall(IsInInstance)
+    if not ok or addon.IsSecret(instanceType) or instanceType ~= "raid" then return false, false end
+    local inProgress = C_InstanceEncounter and C_InstanceEncounter.IsEncounterInProgress or IsEncounterInProgress
+    if type(inProgress) ~= "function" then return true, false end
+    local known, value = pcall(inProgress)
+    return true, known and not addon.IsSecret(value) and value == true
 end
 
 local function playerContext()
@@ -299,11 +367,19 @@ local function playerContext()
     local specID = currentSpecID()
     -- The group-assigned role when there is one; otherwise (solo, or no role
     -- assigned) the role of the current specialization.
-    local role = UnitGroupRolesAssigned and UnitGroupRolesAssigned("player")
-    if role == nil or role == "NONE" then
-        local spec = GetSpecialization and GetSpecialization()
-        role = spec and GetSpecializationRole and GetSpecializationRole(spec) or role
+    local role
+    if type(UnitGroupRolesAssigned) == "function" then
+        local ok, value = pcall(UnitGroupRolesAssigned, "player")
+        if ok and not addon.IsSecret(value) and type(value) == "string" and value ~= "NONE" then role = value end
     end
+    if not role and type(GetSpecialization) == "function" and type(GetSpecializationRole) == "function" then
+        local ok, spec = pcall(GetSpecialization)
+        if ok and not addon.IsSecret(spec) and type(spec) == "number" then
+            local roleOK, value = pcall(GetSpecializationRole, spec)
+            if roleOK and not addon.IsSecret(value) and type(value) == "string" and value ~= "NONE" then role = value end
+        end
+    end
+    local inRaid, raidBoss = raidState()
     local talents = {}
     -- IsPlayerSpell also reports passive talents such as Improved Purify.
     local known = IsPlayerSpell or (C_SpellBook and C_SpellBook.IsSpellKnown) or IsSpellKnown
@@ -318,6 +394,8 @@ local function playerContext()
         rawInstanceID = rawInstanceID,
         uiMapID = uiMapID,
         contentType = contentType,
+        mythicPlus = mythicPlusActive(),
+        inRaid = inRaid, raidBoss = raidBoss,
         -- The raid bosses that may be next (a set of encounter IDs), or nil
         -- when unknown; see Runtime/BossContext.lua.
         bosses = addon.BossContext and addon.BossContext.current or nil,
@@ -356,9 +434,11 @@ local BUTTON_SKINS = {
     modern = { name = "Red (modern)", kit = "128-RedButton" },
     gold = { name = "Gold", kit = "128-GoldRedButton" },
     gray = { name = "Gray", file = "Interface\\Buttons\\UI-Panel-Button-Disabled", pressedFile = "Interface\\Buttons\\UI-Panel-Button-Disabled-Down" },
-    flat = { name = "Flat" },
+    flat = { name = "Flat (custom colors)" },
+    -- Borderless items, like the entries of a dropdown menu.
+    menu = { name = "Menu (borderless)" },
 }
-local BUTTON_SKIN_ORDER = { "red", "modern", "gold", "gray", "flat" }
+local BUTTON_SKIN_ORDER = { "red", "modern", "gold", "gray", "flat", "menu" }
 addon.BUTTON_SKINS, addon.BUTTON_SKIN_ORDER = BUTTON_SKINS, BUTTON_SKIN_ORDER
 
 local function ensureSkinLayer(row)
@@ -453,6 +533,15 @@ local function applySkin(row, skinName, flatColors)
     local skin = BUTTON_SKINS[row.skinName]
     if skin.kit then
         row:SetHighlightAtlas(skin.kit .. "-Highlight")
+    elseif row.skinName == "menu" then
+        -- The hover band of WoW's dropdown menus; no art otherwise.
+        row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+        local highlight = row:GetHighlightTexture()
+        if highlight then
+            highlight:SetTexCoord(0, 1, 0, 1)
+            highlight:SetVertexColor(1, 1, 1, 1)
+            highlight:SetAllPoints()
+        end
     elseif row.skinName == "flat" then
         row:SetHighlightTexture("Interface\\Buttons\\WHITE8X8", "ADD")
         local highlight = row:GetHighlightTexture()
@@ -477,7 +566,7 @@ end
 -- would run, including the safe plain-spell fallback for long expanded links.
 function addon.CalloutMacrotext(window, message, command)
     if not window or not message or message.preview or not window:OverrideSends() then return nil, false end
-    if message.enabled == false then return nil, false end
+    if message.enabled == false or Core.Filters.groupOff(message, nil, calloutGroups(window.db)) then return nil, false end
     if not command then
         local channel = Core.Channel.decide(sendContext())
         local route = channel and ({ PARTY = "party", RAID = "raid", INSTANCE_CHAT = "instance_chat" })[channel]
@@ -1280,8 +1369,9 @@ local function buildTitleBar(window)
     title:SetWordWrap(false)
     window.titleText = title
 
-    -- Clicking the title chooses which callouts to show: automatic (where I
-    -- am), global only, or one instance. Unlike test mode, these still send.
+    -- Clicking the title collapses or expands the list; right-clicking
+    -- chooses which callouts to show: automatic (where I am), global only, or
+    -- one instance. Unlike test mode, these still send.
     local titleButton = CreateFrame("Button", nil, handle)
     titleButton:SetPoint("TOPLEFT", title, "TOPLEFT", -3, 3)
     titleButton:SetPoint("BOTTOMRIGHT", title, "BOTTOMRIGHT", 3, -3)
@@ -1289,14 +1379,11 @@ local function buildTitleBar(window)
     titleButton:SetScript("OnClick", function(self, button)
         -- The mouse-up that ends a drag is not a click.
         if window.dragEndedAt and GetTime() - window.dragEndedAt < 0.25 then return end
-        -- Right-click collapses or expands, like the minimize button;
+        -- Left-click collapses or expands, like the minimize button.
+        if button == "LeftButton" then toggleCollapsed(); return end
         -- Shift+right-click returns a manual choice to automatic.
-        if button == "RightButton" then
-            if IsShiftKeyDown() then
-                if window.override and window.override.kind == "scope" then window:SetManualScope("auto") end
-            else
-                toggleCollapsed()
-            end
+        if IsShiftKeyDown() then
+            if window.override and window.override.kind == "scope" then window:SetManualScope("auto") end
             return
         end
         window:OpenScopeMenu(self)
@@ -1304,8 +1391,8 @@ local function buildTitleBar(window)
     titleButton:SetScript("OnEnter", function(self)
         title:SetTextColor(1, 1, 1)
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
-        GameTooltip:SetText("Click to choose which callouts to show")
-        GameTooltip:AddLine(layoutSettings(window).collapsed and "Right-click to expand the callout list" or "Right-click to collapse to the title bar", 0.8, 0.8, 0.8)
+        GameTooltip:SetText(layoutSettings(window).collapsed and "Click to expand the callout list" or "Click to collapse to the title bar")
+        GameTooltip:AddLine("Right-click to choose which callouts to show", 0.8, 0.8, 0.8)
         if window.override and window.override.kind == "scope" then
             GameTooltip:AddLine("Shift+right-click to go back to where I am (automatic)", 0.8, 0.8, 0.8)
         end
@@ -1316,8 +1403,14 @@ local function buildTitleBar(window)
         GameTooltip:Hide()
     end)
     window.titleButton = titleButton
-    -- The bar around the title text takes the same right-click.
-    handle:SetScript("OnMouseUp", function(_, button) if button == "RightButton" then toggleCollapsed() end end)
+    -- The bar around the title text takes the same clicks. The left
+    -- mouse-up that ends a drag is not a click.
+    handle:SetScript("OnMouseUp", function(_, button)
+        if button == "RightButton" then window:OpenScopeMenu(titleButton); return end
+        if button ~= "LeftButton" or window.dragging then return end
+        if window.dragEndedAt and GetTime() - window.dragEndedAt < 0.25 then return end
+        toggleCollapsed()
+    end)
     return handle
 end
 
@@ -1475,7 +1568,7 @@ local function installCooldownMethods(window, stopDrag)
         end)
     end
     function window:SetCooldowns(cooldown, interval)
-        cooldown, interval = tonumber(cooldown) or 10, tonumber(interval) or 1
+        cooldown, interval = tonumber(cooldown) or DEFAULT_COOLDOWN, tonumber(interval) or DEFAULT_INTERVAL
         if InCombatLockdown() then
             self.pendingCooldownConfig = { cooldown = cooldown, interval = interval }
             return false
@@ -1497,6 +1590,41 @@ end
 
 -- Which callouts show: real scope overrides, test mode, and the title menu.
 local function installScopeMethods(window)
+    -- The group ID of a "collection:<group id>" choice, or nil.
+    local function collectionOf(override)
+        local scope = override and override.kind == "scope" and override.where and override.where.scope
+        return type(scope) == "string" and scope:match("^collection:(.+)$") or nil
+    end
+    function window:CollectionID() return collectionOf(self.override) end
+    -- Also true for the collection test mode will return to.
+    function window:IsCollectionOpen(groupID)
+        local restore = addon.TestMode and addon.TestMode.restoreOverride
+        return collectionOf(restore or self.override) == groupID
+    end
+    -- The groups opened by hand, in group order.
+    function window:Collections()
+        local result = {}
+        for _, group in ipairs(self.db.groups) do
+            if group.manual then result[#result + 1] = group end
+        end
+        return result
+    end
+    -- Back to automatic when a collection is open (or, with an ID, that one),
+    -- including one that test mode would return to.
+    function window:CloseCollection(groupID)
+        local function closes(override)
+            local id = collectionOf(override)
+            return id ~= nil and (groupID == nil or id == groupID)
+        end
+        if addon.TestMode and closes(addon.TestMode.restoreOverride) then addon.TestMode.restoreOverride = nil end
+        if closes(self.pendingOverride) then self.pendingOverride = nil end
+        if closes(self.override) then
+            -- SetOverride drops a queued test mode change; keep it.
+            local pending, pendingSet = self.pendingOverride, self.pendingOverrideSet
+            self:SetOverride(nil)
+            self.pendingOverride, self.pendingOverrideSet = pending, pendingSet
+        end
+    end
     -- An override either selects a real scope or supplies all simulated test
     -- context. It remains session-only, like the old separate controls.
     function window:IsTestOverride()
@@ -1515,12 +1643,16 @@ local function installScopeMethods(window)
         end
         if override.kind == "test" then
             local context = copyTable(override.context)
+            context.picked = "test"
             context.groups = calloutGroups(self.db)
             return context
         end
         local scope = override.where and override.where.scope
         local context = playerContext()
-        if scope == "global" then
+        local collection = collectionOf(override)
+        if collection then
+            context.collection = collection
+        elseif scope == "global" then
             context.instanceID = nil
         else
             local item = addon.Catalog.get(scope)
@@ -1529,6 +1661,7 @@ local function installScopeMethods(window)
         end
         -- A chosen scope is not where the player is: every boss's callouts.
         context.bosses = nil
+        context.picked = scope
         context.groups = calloutGroups(self.db)
         return context
     end
@@ -1552,21 +1685,45 @@ local function installScopeMethods(window)
             self.titleText:SetTextColor(1, 0.82, 0)
             return
         end
-        local name = scope == "global" and "Group callouts only" or addon.Catalog.nameFor(scope)
+        local name
+        local collection = self:CollectionID()
+        if collection then
+            local group = calloutGroups(self.db)[collection]
+            name = group and group.name or "Collection"
+        else
+            name = scope == "global" and "Group callouts only" or addon.Catalog.nameFor(scope)
+        end
         self.titleText:SetText("Bosun: " .. name)
         self.titleText:SetTextColor(1, 0.55, 0.15)
     end
-    function window:SetManualScope(scope)
+    -- With `reveal`, the panel shows while this choice lasts, even when the
+    -- hide rules would hide it.
+    function window:SetManualScope(scope, reveal)
+        -- Opening a collection brings back a panel hidden by hand.
+        if type(scope) == "string" and scope:find("^collection:") then self:EndHandHide() end
         local pendingTest = self.pendingOverrideSet and self.pendingOverride and self.pendingOverride.kind == "test"
         if (self:IsTestOverride() or pendingTest) and addon.TestMode then
-            addon.TestMode:SetRestoreScope(scope)
+            addon.TestMode:SetRestoreScope(scope, reveal)
             return
         end
         if scope == "auto" then
             self:SetOverride(nil)
             return
         end
-        self:SetOverride({ kind = "scope", sends = true, where = { scope = scope } })
+        self:SetOverride({ kind = "scope", sends = true, where = { scope = scope, reveal = reveal } })
+    end
+    -- A choice from a menu that did not open on the panel: the panel may be
+    -- hidden, so it appears with the choice. Automatic goes back to the
+    -- normal rules, undoing a show or hide by hand.
+    function window:PickScope(scope)
+        self:EndHandHide()
+        if scope == "auto" then
+            self.manualShown, self.pendingShown = false, nil
+            self:SetManualScope(scope)
+            return
+        end
+        self:SetManualScope(scope, true)
+        if InCombatLockdown() and not self:PanelVisible() then self:SayAfterCombat(true) end
     end
     -- Test mode: the panel shows what it would for a simulated player, group
     -- and instance. Callouts do not send while it is on. Protected changes
@@ -1604,26 +1761,54 @@ local function installScopeMethods(window)
         self:Render()
         return true
     end
-    function window:OpenScopeMenu(owner)
-        MenuUtil.CreateContextMenu(owner, addon.CappedMenu(function(_, root)
-            local function isSelected(value)
-                local override
-                local pendingTest = self.pendingOverrideSet and self.pendingOverride and self.pendingOverride.kind == "test"
-                if (self:IsTestOverride() or pendingTest) and addon.TestMode then
-                    override = addon.TestMode.restoreOverride
-                else
-                    override = self.override
-                end
-                local scope = override and override.kind == "scope" and override.where and override.where.scope
-                return (scope or "auto") == value
+    local function isSelected(value)
+        local override
+        local pendingTest = window.pendingOverrideSet and window.pendingOverride and window.pendingOverride.kind == "test"
+        if (window:IsTestOverride() or pendingTest) and addon.TestMode then
+            override = addon.TestMode.restoreOverride
+        else
+            override = window.override
+        end
+        local scope = override and override.kind == "scope" and override.where and override.where.scope
+        return (scope or "auto") == value
+    end
+    local function setSelected(value) window:SetManualScope(value) end
+    local function pickScope(value) window:PickScope(value) end
+    local function addCollections(parent, collections, choose)
+        local counts = {}
+        for _, message in ipairs(window.store:list()) do
+            if message.scope.kind == "global" and message.kind ~= "separator" then
+                counts[message.scope.group] = (counts[message.scope.group] or 0) + 1
             end
-            local function setSelected(value) self:SetManualScope(value) end
+        end
+        for _, group in ipairs(collections) do
+            local count = counts[group.id]
+            parent:CreateRadio(group.name .. (count and " |cff999999(" .. count .. ")|r" or ""),
+                isSelected, choose, "collection:" .. group.id)
+        end
+    end
+    -- Only the collections, at the cursor; false when there are none.
+    function window:OpenCollectionMenu()
+        local collections = self:Collections()
+        if #collections == 0 then return false end
+        MenuUtil.CreateContextMenu(UIParent, addon.CappedMenu(function(_, root)
+            root:CreateTitle("Collections")
+            addCollections(root, collections, pickScope)
+        end))
+        return true
+    end
+    -- Opened from the panel's title or from the launcher (Launcher.lua).
+    function window:OpenScopeMenu(owner)
+        local choose = owner == self.titleButton and setSelected or pickScope
+        MenuUtil.CreateContextMenu(owner, addon.CappedMenu(function(_, root)
             root:CreateTitle("Show callouts for")
-            root:CreateRadio("Where I am (automatic)", isSelected, setSelected, "auto")
-            root:CreateRadio("Group callouts only", isSelected, setSelected, "global")
+            root:CreateRadio("Where I am (automatic)", isSelected, choose, "auto")
+            root:CreateRadio("Group callouts only", isSelected, choose, "global")
+            local collections = self:Collections()
+            if #collections > 0 then addCollections(root:CreateButton("Collections"), collections, choose) end
             root:CreateDivider()
             local editor = addon.Editor
-            if editor and editor.addInstanceMenu then editor:addInstanceMenu(root, isSelected, setSelected, editor:instanceCounts()) end
+            if editor and editor.addInstanceMenu then editor:addInstanceMenu(root, isSelected, choose, editor:instanceCounts()) end
             if addon.OpenTestMode then
                 root:CreateDivider()
                 root:CreateButton("Test mode...", function() addon.OpenTestMode() end)
@@ -1633,6 +1818,12 @@ local function installScopeMethods(window)
 end
 
 -- Visibility, opacity, icons, collapsing, locking and usage marks.
+-- Room on the right of the list: for the scroll bar, or for the size grip so
+-- it does not cover the bottom button.
+local function listInset(window, scrolling)
+    return scrolling and 24 or window.resizeGrip:IsShown() and 22 or 8
+end
+
 local function installDisplayMethods(window, stopDrag)
     -- "Hide when not in a group", plus optionally "...and when not in an
     -- instance": with both, the panel shows only in a group inside an instance.
@@ -1760,12 +1951,10 @@ local function installDisplayMethods(window, stopDrag)
             self:UpdateListInsets()
         end
     end
-    -- Leave room on the right for the scroll bar, or for the size grip so it
-    -- does not cover the bottom button. Moves secure rows: out of combat only.
+    -- Moves secure rows: out of combat only.
     function window:UpdateListInsets()
         if InCombatLockdown() then self.pendingRender = true; return end
-        local right = 8
-        if self.scrolling then right = 24 elseif self.resizeGrip:IsShown() then right = 22 end
+        local right = listInset(self, self.scrolling)
         self.list:ClearAllPoints()
         if layoutSettings(self).growUp then
             self.list:SetPoint("BOTTOMLEFT", 8, LIST_TOP)
@@ -1797,10 +1986,47 @@ local function installDisplayMethods(window, stopDrag)
             self:Render()
         end)
     end
-    -- /bosun show keeps the window up; hide hides it until the next
-    -- render decides again. Out of combat only.
-    function window:ApplyManualShown(shown)
-        if shown then self:Show(); self:Render() else self:Hide() end
+    -- Hiding by hand keeps the window hidden until EndHandHide. Showing by
+    -- hand keeps it up; a toggle does so only when the rules would hide it,
+    -- so hiding and showing again changes nothing. Out of combat only.
+    function window:ApplyManualShown(shown, toggled)
+        self.handHidden = not shown or nil
+        self.manualShown = shown and not toggled
+        self:Render()
+        if shown and not self:IsShown() then
+            self.manualShown = true
+            self:Render()
+        end
+    end
+    -- Hiding by hand ends when a collection is opened or an instance entered.
+    function window:EndHandHide()
+        self.handHidden = nil
+        if self.pendingShown == false then self.pendingShown = nil end
+    end
+    -- "Hide in combat" hides the parent, not the window itself.
+    function window:PanelVisible() return self:IsShown() and self.wrapper:IsShown() end
+    function window:SayAfterCombat(shown)
+        addon.Print(shown and "The panel will show after combat." or "The panel will hide after combat.")
+    end
+    -- /bosun show and hide, and the launcher. The window holds secure
+    -- buttons, so in combat the choice waits for combat to end.
+    function window:SetPanelShown(shown, toggled)
+        if not shown and (self:IsTestOverride() or self.separatorPreview) then
+            addon.Print("The panel stays visible in test mode and while previewing the separator.")
+            return
+        end
+        if InCombatLockdown() then
+            self.pendingShown, self.pendingToggled = shown, toggled
+            self.combatNote:Show()
+            self:SayAfterCombat(shown)
+        else
+            self:ApplyManualShown(shown, toggled)
+        end
+    end
+    function window:TogglePanel()
+        local shown = self.pendingShown
+        if shown == nil then shown = self:PanelVisible() end
+        self:SetPanelShown(not shown, true)
     end
     function window:ResetUsageForContext(newChallenge)
         local base = usageInstanceKey()
@@ -1861,30 +2087,81 @@ local function collectMessages(window, context)
     return breaksBefore
 end
 
--- Rows and separators placed for orientation and scroll offset; then the
--- height that fits them and the scroll bar.
-local function layoutRows(window, settings, visibleRows, collapsed)
-    local breaksBefore = window.breaksBefore
-    -- Separators between the rows on screen.
-    local gap = separatorGap(settings)
-    local offset = window.offset or 0
-    local shownCount = math.min(visibleRows, #window.messages - offset)
-    local separatorRows = {}
-    for index = 2, shownCount do
-        if breaksBefore[offset + index] then separatorRows[#separatorRows + 1] = index end
+-- Where rows go when stacked without gaps: the offset of each of `total` rows
+-- from the title bar's end of the list, the separators before the slots in
+-- `breaks`, and the panel height. Only the first `shown` rows are on screen.
+local function stackRows(window, settings, breaks, shown, total, collapsed)
+    local rowHeight, gap = window.rowHeight or ROW_HEIGHT, separatorGap(settings)
+    local stack = { rows = {}, separators = {}, separatorRows = {} }
+    for slot = 1, total do
+        local y = (slot - 1) * rowHeight + #stack.separators * gap
+        if slot > 1 and slot <= shown and breaks[slot] then
+            -- Centered in the space between the two buttons.
+            local above = y - rowHeight + settings.buttonHeight
+            y = y + gap
+            stack.separatorRows[#stack.separatorRows + 1] = slot
+            stack.separators[#stack.separators + 1] = math.floor((above + y - settings.separatorThickness) / 2 + 0.5)
+        end
+        stack.rows[slot] = y
     end
-    window.separatorAt = separatorRows[1]
-    window.separatorRows = separatorRows
-    local rowHeight = window.rowHeight or ROW_HEIGHT
     -- Grow up but read top to bottom: lay the rows out from the top of the
     -- block they fill, then measure that from the bottom.
-    local topDownUp = settings.growUp and settings.growUpTopDown
-    local blockHeight = (math.max(1, shownCount) - 1) * rowHeight + settings.buttonHeight + #separatorRows * gap
-    local passed = 0
+    if settings.growUp and settings.growUpTopDown then
+        local blockHeight = (math.max(1, shown) - 1) * rowHeight + settings.buttonHeight + #stack.separators * gap
+        for slot, y in ipairs(stack.rows) do stack.rows[slot] = blockHeight - y - settings.buttonHeight end
+        for number, y in ipairs(stack.separators) do stack.separators[number] = blockHeight - y - settings.separatorThickness end
+    end
+    stack.height = collapsed and COLLAPSED_HEIGHT
+        or math.max(MIN_PANEL_HEIGHT, heightForRows(math.max(1, shown), rowHeight, settings.buttonHeight, #stack.separators * gap))
+    return stack
+end
+
+-- The separators and the scroll bar are not protected: these two also run in
+-- combat, when a raid boss changes the list.
+local function placeSeparators(window, settings, stack, collapsed)
+    for number = #window.separators + 1, #stack.separators do window.separators[number] = window.makeSeparator() end
+    for number, separator in ipairs(window.separators) do
+        local y = stack.separators[number]
+        separator:ClearAllPoints()
+        if y then
+            separator:ApplyStyle(settings)
+            if settings.growUp then
+                separator:SetPoint("BOTTOMLEFT", window.list, "BOTTOMLEFT", 6, y)
+                separator:SetPoint("BOTTOMRIGHT", window.list, "BOTTOMRIGHT", -6, y)
+            else
+                separator:SetPoint("TOPLEFT", window.list, "TOPLEFT", 6, -y)
+                separator:SetPoint("TOPRIGHT", window.list, "TOPRIGHT", -6, -y)
+            end
+        end
+        separator:SetShown(y ~= nil and not collapsed)
+    end
+end
+
+local function placeScrollBar(window, settings, count, offset, visibleRows, collapsed)
+    local scrolling = not collapsed and count > visibleRows
+    window.scrollBar:SetShown(scrolling)
+    if scrolling then
+        window.scrollMax = count - visibleRows
+        local flipped = settings.growUp and not settings.growUpTopDown
+        window.scrollValue = flipped and (window.scrollMax - offset) or offset
+        window.scrollBar:SetMinMaxValues(0, window.scrollMax)
+        window.scrollBar:SetValue(window.scrollValue)
+    end
+    window.scrolling = scrolling
+end
+
+-- Rows and separators placed for orientation and scroll offset; then the
+-- height that fits them and the scroll bar. Returns the layout used.
+local function layoutRows(window, settings, visibleRows, collapsed)
+    local offset = window.offset or 0
+    local shownCount = math.min(visibleRows, #window.messages - offset)
+    local breaks = {}
+    for slot = 2, shownCount do breaks[slot] = window.breaksBefore[offset + slot] end
+    local stack = stackRows(window, settings, breaks, shownCount, #window.rows, collapsed)
+    window.separatorAt = stack.separatorRows[1]
+    window.separatorRows = stack.separatorRows
     for index, row in ipairs(window.rows) do
-        if separatorRows[passed + 1] == index then passed = passed + 1 end
-        local y = (index - 1) * rowHeight + passed * gap
-        if topDownUp then y = blockHeight - y - settings.buttonHeight end
+        local y = stack.rows[index]
         row.offsetY = y
         row:ClearAllPoints()
         if settings.growUp then
@@ -1895,51 +2172,58 @@ local function layoutRows(window, settings, visibleRows, collapsed)
             row:SetPoint("TOPRIGHT", 0, -y)
         end
     end
-    for number = #window.separators + 1, #separatorRows do window.separators[number] = window.makeSeparator() end
-    for number, separator in ipairs(window.separators) do
-        local at = separatorRows[number]
-        separator:ClearAllPoints()
-        if at then
-            -- Centered in the space between the two buttons.
-            local above = (at - 2) * rowHeight + (number - 1) * gap + settings.buttonHeight
-            local below = (at - 1) * rowHeight + number * gap
-            local y = math.floor((above + below - settings.separatorThickness) / 2 + 0.5)
-            if topDownUp then y = blockHeight - y - settings.separatorThickness end
-            separator:ApplyStyle(settings)
-            if settings.growUp then
-                separator:SetPoint("BOTTOMLEFT", window.list, "BOTTOMLEFT", 6, y)
-                separator:SetPoint("BOTTOMRIGHT", window.list, "BOTTOMRIGHT", -6, y)
-            else
-                separator:SetPoint("TOPLEFT", window.list, "TOPLEFT", 6, -y)
-                separator:SetPoint("TOPRIGHT", window.list, "TOPRIGHT", -6, -y)
-            end
-        end
-        separator:SetShown(at ~= nil and not collapsed)
-    end
-    local shownRows = math.max(1, math.min(#window.messages, visibleRows))
-    local height = collapsed and COLLAPSED_HEIGHT
-        or math.max(57, heightForRows(shownRows, rowHeight, settings.buttonHeight, #separatorRows * gap))
-    window:SetHeightKeepingTop(height)
+    placeSeparators(window, settings, stack, collapsed)
+    window:SetHeightKeepingTop(stack.height)
     if collapsed then window.empty:Hide() end
-    local scrolling = not collapsed and #window.messages > visibleRows
-    window.scrollBar:SetShown(scrolling)
-    if scrolling then
-        window.scrollMax = #window.messages - visibleRows
-        local flipped = settings.growUp and not settings.growUpTopDown
-        window.scrollValue = flipped and (window.scrollMax - window.offset) or window.offset
-        window.scrollBar:SetMinMaxValues(0, window.scrollMax)
-        window.scrollBar:SetValue(window.scrollValue)
-    end
-    window.scrolling = scrolling
+    placeScrollBar(window, settings, #window.messages, offset, visibleRows, collapsed)
     window:UpdateListInsets()
+    return stack
 end
 
--- The rows on screen that send the same text share one cooldown.
-local function bodyPeersOf(window, visibleRows)
+local function hidesOnBoss(message)
+    return message.filters ~= nil and message.filters.hideInMythicPlus == true
+end
+
+-- What the list shows during a raid boss fight: the callouts without "Hide in
+-- Mythic+ & raid bosses", from the same scroll position. Those already on
+-- screen keep their row; others from the list fill the freed places from
+-- spare rows. Returns nil when no callout has the option.
+local function bossView(window, visibleRows)
+    local offset, remaining, before = window.offset or 0, {}, 0
+    for index, message in ipairs(window.messages) do
+        if not hidesOnBoss(message) then
+            remaining[#remaining + 1] = index
+            if index <= offset then before = before + 1 end
+        end
+    end
+    if #remaining == #window.messages then return nil end
+    local view = { rows = {}, spares = {}, breaks = {}, total = #remaining, visibleRows = visibleRows,
+        offset = math.min(before, math.max(0, #remaining - visibleRows)) }
+    local nextSpare, previous = visibleRows + 1, nil
+    for position = view.offset + 1, math.min(#remaining, view.offset + visibleRows) do
+        local index = remaining[position]
+        local row = index - offset
+        if row < 1 or row > visibleRows then row, nextSpare = nextSpare, nextSpare + 1 end
+        -- Past the last row there is no spare left: the list just shrinks.
+        if row <= MAX_ROWS then
+            local slot = #view.rows + 1
+            view.rows[slot] = row
+            if row > visibleRows then view.spares[row] = window.messages[index] end
+            for at = (previous or index) + 1, index do
+                if window.breaksBefore[at] then view.breaks[slot] = true end
+            end
+            previous = index
+        end
+    end
+    return view
+end
+
+-- The rows (by index) that send the same text share one cooldown.
+local function bodyPeersOf(rowMessages)
     local bodyPeers = {}
     for index = 1, MAX_ROWS do
-        local message = window.messages[(window.offset or 0) + index]
-        if message and index <= visibleRows then
+        local message = rowMessages[index]
+        if message then
             local key = bodyHash(message.body)
             bodyPeers[key] = bodyPeers[key] or {}
             bodyPeers[key][#bodyPeers[key] + 1] = index
@@ -2025,6 +2309,26 @@ local function clearRow(window, row)
     row:SetAttribute("bosun-peer-count", 0); row:Hide()
 end
 
+-- The editor's group page says what the panel does right now.
+local function panelChanged()
+    if addon.Editor then addon.Editor:refreshPanelStatus() end
+end
+
+-- Whether the panel shows with this many callouts (outside test mode), and if
+-- not, why.
+local function panelShown(window, count, roleAllowed)
+    if window.separatorPreview then return true end
+    if window.handHidden then return false, "hidden by hand" end
+    -- A collection, or a choice made while the panel was hidden, was
+    -- opened on purpose: the hide rules do not apply.
+    local opened = window:CollectionID() or (window.override and window.override.where.reveal)
+    if window.manualShown or opened then return true end
+    if count == 0 then return false, "no callouts match" end
+    if not roleAllowed then return false, "role" end
+    local hidden, reason = window:HiddenByRules()
+    return not hidden, reason
+end
+
 -- Shown or hidden by the rules; a test override stays visible and reports
 -- why the real panel would hide.
 local function updateShown(window, settings, roleAllowed)
@@ -2042,13 +2346,112 @@ local function updateShown(window, settings, roleAllowed)
         if addon.TestMode and addon.TestMode.onRender then addon.TestMode.onRender(#window.messages, reason) end
     else
         window.testHiddenReason = nil
-        window:SetShown(window.manualShown or window.separatorPreview or ((#window.messages > 0) and roleAllowed and not hiddenByRule))
+        local shown, reason = panelShown(window, #window.messages, roleAllowed)
+        window.hiddenReason = reason
+        window:SetShown(shown)
     end
+end
+
+-- A pull starts combat, when Render has to wait, so the game itself switches
+-- the list on a raid boss: this state follows the boss units. Between them
+-- (an intermission) "combat" keeps the list as it is until the fight ends.
+local BOSS_STATES = "[@boss1,exists][@boss2,exists][@boss3,exists][@boss4,exists][@boss5,exists] boss; [combat] combat; none"
+
+-- Runs in the game's restricted environment. Every position and size was
+-- worked out by Render; "full-" is the normal list and "boss-" the shorter one.
+local BOSS_BODY = [[
+    if newstate ~= "boss" and newstate ~= "none" then return end
+    local boss = newstate == "boss"
+    if boss == (self:GetAttribute("applied") or false) then return end
+    self:SetAttribute("applied", boss)
+    local list = boss and "boss-" or "full-"
+    local edge = self:GetAttribute("edge")
+    local left, right = edge .. "LEFT", edge .. "RIGHT"
+    for index = 1, self:GetAttribute("rows") do
+        local row = self:GetFrameRef("row-" .. index)
+        local y = row:GetAttribute("bosun-" .. list .. "y")
+        if y then
+            row:ClearAllPoints()
+            row:SetPoint(left, "$parent", left, 0, y)
+            row:SetPoint(right, "$parent", right, 0, y)
+            row:Show()
+        else
+            row:Hide()
+        end
+        -- The game never times out a token whose button moved or hid, which
+        -- would block the callout for the rest of the fight.
+        self:GetFrameRef("token-" .. index):Hide()
+    end
+    self:GetFrameRef("interval-token"):Hide()
+    local frame, top = self:GetFrameRef("list"), self:GetAttribute("list-y")
+    frame:ClearAllPoints()
+    frame:SetPoint(left, "$parent", left, 8, top)
+    frame:SetPoint(right, "$parent", right, -self:GetAttribute(list .. "inset"), top)
+    local window = self:GetFrameRef("window")
+    window:SetHeight(self:GetAttribute(list .. "height"))
+    if self:GetAttribute(list .. "shown") then window:Show() else window:Hide() end
+    self:CallMethod("BosunBossChanged", boss)
+]]
+
+local function createBossHeader(window)
+    local header = CreateFrame("Frame", addonName .. "BossHeader", UIParent, "SecureHandlerStateTemplate")
+    for index, row in ipairs(window.rows) do
+        header:SetFrameRef("row-" .. index, row)
+        header:SetFrameRef("token-" .. index, row.cooldownToken)
+    end
+    header:SetFrameRef("interval-token", window.intervalToken)
+    header:SetFrameRef("list", window.list)
+    header:SetFrameRef("window", window)
+    -- The unprotected parts of the list, which the secure code cannot reach.
+    function header:BosunBossChanged(boss)
+        local view, settings = window.bossView, layoutSettings(window)
+        if not view then return end
+        local collapsed = settings.collapsed
+        placeSeparators(window, settings, boss and view.stack or view.fullStack, collapsed)
+        placeScrollBar(window, settings, boss and view.total or #window.messages, boss and view.offset or window.offset,
+            view.visibleRows, collapsed)
+        window.empty:SetShown(boss and #view.rows == 0 and not collapsed)
+        panelChanged()
+    end
+    header:SetAttribute("_onstate-boss", BOSS_BODY)
+    window.bossHeader = header
+    return header
+end
+
+-- Hands the boss list to the secure code, or with no view turns it off.
+local function armBossView(window, settings, view, fullStack, collapsed, shown)
+    local header = window.bossHeader
+    if window.bossView then UnregisterStateDriver(header, "boss") end
+    window.bossView = view
+    if not view then return end
+    header = header or createBossHeader(window)
+    view.fullStack = fullStack
+    view.stack = stackRows(window, settings, view.breaks, #view.rows, #view.rows, collapsed)
+    local direction = settings.growUp and 1 or -1
+    for index, row in ipairs(window.rows) do
+        row:SetAttribute("bosun-full-y", row:IsShown() and direction * row.offsetY or nil)
+        row:SetAttribute("bosun-boss-y", nil)
+    end
+    for slot, index in ipairs(view.rows) do window.rows[index]:SetAttribute("bosun-boss-y", direction * view.stack.rows[slot]) end
+    header:SetAttribute("edge", settings.growUp and "BOTTOM" or "TOP")
+    header:SetAttribute("rows", #window.rows)
+    header:SetAttribute("list-y", direction * LIST_TOP)
+    header:SetAttribute("full-inset", listInset(window, window.scrolling))
+    header:SetAttribute("boss-inset", listInset(window, not collapsed and view.total > view.visibleRows))
+    header:SetAttribute("full-height", fullStack.height)
+    header:SetAttribute("boss-height", view.stack.height)
+    header:SetAttribute("full-shown", window:IsShown())
+    header:SetAttribute("boss-shown", shown)
+    -- Render has just drawn the full list: forget the last state, so a boss
+    -- that is already there switches it again at once.
+    header:SetAttribute("applied", nil)
+    header:SetAttribute("state-boss", nil)
+    RegisterStateDriver(header, "boss", BOSS_STATES)
 end
 
 local function installRender(window)
     function window:Render()
-        if InCombatLockdown() then self.pendingRender = true; return end
+        if InCombatLockdown() then self.pendingRender = true; panelChanged(); return end
         self.pendingRender = nil
         self:HideHoverIcon()
         local context = self:OverrideContext()
@@ -2067,13 +2470,18 @@ local function installRender(window)
         self.list:SetShown(not collapsed)
         self.collapseButton:SetText(collapsed and "+" or "-")
         self:UpdateResizeGrip()
-        layoutRows(self, settings, visibleRows, collapsed)
-        local bodyPeers = bodyPeersOf(self, visibleRows)
+        local stack = layoutRows(self, settings, visibleRows, collapsed)
+        -- An opened collection ignores the filters, on a boss too.
+        local view = context.inRaid and not context.collection and not self.sizing and bossView(self, visibleRows) or nil
+        local rowMessages = view and view.spares or {}
+        for index = 1, visibleRows do rowMessages[index] = self.messages[self.offset + index] end
+        local bodyPeers = bodyPeersOf(rowMessages)
         for index, row in ipairs(self.rows) do
-            local message = index <= visibleRows and self.messages[(self.offset or 0) + index] or nil
+            local message = rowMessages[index]
             row.message = message
             if message then
                 bindRow(self, row, index, message, settings, context, noSend, bodyPeers)
+                if index > visibleRows then row:Hide() end
             else
                 clearRow(self, row)
             end
@@ -2081,7 +2489,43 @@ local function installRender(window)
         self:UpdateUsageDots()
         if addon.ActionBar then addon.ActionBar.Update(self) end
         updateShown(self, settings, roleAllowed)
+        local bossShown = view and panelShown(self, #view.rows, roleAllowed)
+        armBossView(self, settings, view, stack, collapsed, bossShown)
         self:ApplyOpacity()
+        panelChanged()
+    end
+    -- What the panel does with a group's callouts, from its last redraw: in
+    -- combat that is still what it shows. `reasons` says why each callout is
+    -- left out and `group` why all are, as Filters.matches puts it; `hidden`
+    -- why the panel itself can't be seen.
+    function window:GroupReport(groupID)
+        local context, groups = self.context or self:OverrideContext(), calloutGroups(self.db)
+        local onBoss = self.bossView ~= nil and self.bossHeader:GetAttribute("applied") == true
+        if onBoss then context = setmetatable({ raidBoss = true }, { __index = context }) end
+        local drawn = {}
+        for _, message in ipairs(self.messages or {}) do
+            if not (onBoss and hidesOnBoss(message)) then drawn[message.id] = true end
+        end
+        local report = { shown = 0, total = 0, off = 0, reasons = {}, picked = context.picked, collection = context.collection,
+            contentType = context.contentType, waiting = self.pendingRender == true }
+        local _, groupReason = Core.Filters.matches({ scope = { kind = "global", group = groupID }, filters = {} }, context, groups)
+        report.group = groupReason
+        for id, message in pairs(self.store.messages) do
+            if message.kind ~= "separator" and message.scope.kind == "global" and message.scope.group == groupID then
+                report.total = report.total + 1
+                if message.enabled == false then report.off = report.off + 1 end
+                if drawn[id] then
+                    report.shown = report.shown + 1
+                else
+                    local _, reason = Core.Filters.matches(message, context, groups)
+                    report.reasons[id] = reason or "waiting"
+                end
+            end
+        end
+        if not self:IsShown() then report.hidden = self.hiddenReason or "no callouts match"
+        elseif not self.wrapper:IsShown() then report.hidden = "combat"
+        elseif layoutSettings(self).collapsed then report.hidden = "collapsed" end
+        return report
     end
 end
 
@@ -2099,10 +2543,72 @@ local function createWindow()
     window:SetMovable(true)
     window:SetClampedToScreen(true)
     window:EnableMouseWheel(true)
-    window.cooldownSeconds, window.intervalSeconds = 10, 1
+    window.cooldownSeconds, window.intervalSeconds = DEFAULT_COOLDOWN, DEFAULT_INTERVAL
     window.cooldownExpiries = {}
     window.cooldownExpiriesByMessage = {}
     window.activeFlashes = {}
+    -- Keep the preview outside the protected window hierarchy for combat.
+    local preview = CreateFrame("Frame", nil, UIParent)
+    preview:SetFrameStrata("HIGH")
+    preview:EnableMouse(false)
+    preview.fill = preview:CreateTexture(nil, "BACKGROUND")
+    preview.fill:SetAllPoints()
+    preview.edges, preview.lines = {}, {}
+    for index = 1, 4 do preview.edges[index] = preview:CreateTexture(nil, "OVERLAY") end
+    preview.label = preview:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    preview.label:SetJustifyH("RIGHT")
+    preview.label:SetWordWrap(false)
+    preview:Hide()
+    window.rowsPreview = preview
+    function window:HideRowsPreview() preview:Hide() end
+    function window:ShowRowsPreview(rows)
+        local settings = layoutSettings(self)
+        rows = math.max(1, math.min(MAX_ROWS, math.floor(tonumber(rows) or 1)))
+        local rowHeight = settings.buttonHeight + settings.spacing
+        local height = math.max(MIN_PANEL_HEIGHT, heightForRows(rows, rowHeight, settings.buttonHeight, 0))
+        local color = settings.fontColor
+        local pixel = 1 / self:GetEffectiveScale()
+        preview:SetScale(self:GetEffectiveScale() / UIParent:GetEffectiveScale())
+        preview:ClearAllPoints()
+        local edge = settings.growUp and "BOTTOM" or "TOP"
+        preview:SetPoint(edge .. "LEFT", self, edge .. "LEFT")
+        preview:SetPoint(edge .. "RIGHT", self, edge .. "RIGHT")
+        preview:SetHeight(height)
+        preview.fill:SetColorTexture(color[1], color[2], color[3], 0.12)
+        for index, texture in ipairs(preview.edges) do
+            texture:ClearAllPoints()
+            texture:SetColorTexture(color[1], color[2], color[3], 0.9)
+            if index <= 2 then
+                local side = index == 1 and "TOP" or "BOTTOM"
+                texture:SetPoint(side .. "LEFT"); texture:SetPoint(side .. "RIGHT"); texture:SetHeight(pixel)
+            else
+                local side = index == 3 and "LEFT" or "RIGHT"
+                texture:SetPoint("TOP" .. side); texture:SetPoint("BOTTOM" .. side); texture:SetWidth(pixel)
+            end
+        end
+        for index = 1, math.max(#preview.lines, rows - 1) do
+            local line = preview.lines[index]
+            if not line then line = preview:CreateTexture(nil, "ARTWORK"); preview.lines[index] = line end
+            line:ClearAllPoints()
+            if index < rows then
+                local offset = LIST_TOP + index * rowHeight - settings.spacing / 2
+                local anchor = settings.growUp and "BOTTOM" or "TOP"
+                local y = settings.growUp and offset or -offset
+                line:SetPoint(anchor .. "LEFT", preview, anchor .. "LEFT", pixel, y)
+                line:SetPoint(anchor .. "RIGHT", preview, anchor .. "RIGHT", -pixel, y)
+                line:SetHeight(pixel)
+                line:SetColorTexture(color[1], color[2], color[3], 0.25)
+                line:Show()
+            else line:Hide() end
+        end
+        preview.label:ClearAllPoints()
+        local labelEdge = settings.growUp and "TOP" or "BOTTOM"
+        preview.label:SetPoint(labelEdge .. "LEFT", preview, labelEdge .. "LEFT", 4, settings.growUp and -3 or 3)
+        preview.label:SetPoint(labelEdge .. "RIGHT", preview, labelEdge .. "RIGHT", -4, settings.growUp and -3 or 3)
+        preview.label:SetTextColor(color[1], color[2], color[3], 1)
+        preview.label:SetText(("Up to %d callout%s"):format(rows, rows == 1 and "" or "s"))
+        preview:Show()
+    end
     buildHoverIcon(window)
     window.cooldownHeader = CreateFrame("Frame", addonName .. "CooldownHeader", UIParent, "SecureHandlerBaseTemplate")
     local intervalToken = CreateFrame("Frame", nil, UIParent, "SecureFrameTemplate")
@@ -2120,6 +2626,9 @@ local function createWindow()
     installScopeMethods(window)
     installDisplayMethods(window, stopDrag)
     installRender(window)
+    -- "Hide in combat" hides the parent without a redraw.
+    wrapper:HookScript("OnShow", panelChanged)
+    wrapper:HookScript("OnHide", panelChanged)
     return window
 end
 
@@ -2145,6 +2654,7 @@ local function createLayoutAPI(window)
         self:ApplyCombatHiding()
         self:ApplyLayout()
         self:Render()
+        addon.Alerts.SettingsChanged()
         refreshEditor()
         return true
     end
@@ -2171,13 +2681,13 @@ local function createLayoutAPI(window)
         return false
     end
     function window:SetPerSpec(enabled)
-        self.profile.perSpec = enabled and true or false
+        self.profile.perSpec = not addon.IsForever and enabled and true or false
         -- The first time this is turned on, every spec starts on the current
         -- layout (older versions could leave stale per-spec choices behind),
         -- so nothing changes until a spec is given another layout. Later,
         -- turning it back on restores the choices made here; a spec without
         -- one still starts on the current layout.
-        if self.profile.perSpec and GetNumSpecializations then
+        if self.profile.perSpec and GetNumSpecializations and GetSpecializationInfo then
             local first = not self.profile.specLayoutsChosen
             self.profile.specLayoutsChosen = true
             for index = 1, GetNumSpecializations() do
@@ -2193,12 +2703,13 @@ local function createLayoutAPI(window)
     end
     function window:CurrentSpecName()
         local spec = GetSpecialization and GetSpecialization()
-        return spec and select(2, GetSpecializationInfo(spec)) or nil
+        return spec and GetSpecializationInfo and select(2, GetSpecializationInfo(spec)) or nil
     end
 end
 
--- The game's AddOns options page only points to the editor, which holds
--- every setting.
+-- The game's AddOns options page points to the editor, which holds every
+-- setting. It also turns the minimap button on and off, as people look here
+-- for that first.
 local function createOptionsPage()
     local panel = CreateFrame("Frame", addonName .. "OptionsPage", UIParent)
     panel.name = "Bosun"
@@ -2223,6 +2734,16 @@ local function createOptionsPage()
     settingsButton:SetPoint("LEFT", editButton, "RIGHT", 10, 0)
     settingsButton:SetText("Settings")
     settingsButton:SetScript("OnClick", function() openAt(true) end)
+    local minimapButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    minimapButton:SetSize(180, 28)
+    minimapButton:SetPoint("LEFT", settingsButton, "RIGHT", 10, 0)
+    minimapButton:SetScript("OnClick", function() addon.Launcher.SetHidden(not addon.Launcher.Settings().hide) end)
+    panel.minimapButton = minimapButton
+    -- Launcher.SetHidden calls this, whichever way the setting was changed.
+    function addon.RefreshOptionsPage()
+        minimapButton:SetText(addon.Launcher.Settings().hide and "Show minimap button" or "Hide minimap button")
+    end
+    addon.RefreshOptionsPage()
     local help = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
     help:SetPoint("TOPLEFT", editButton, "BOTTOMLEFT", 0, -24)
     help:SetWidth(560)
@@ -2234,7 +2755,7 @@ local function createOptionsPage()
         .. "|cffffd100/bosun settings|r   open its settings page\n"
         .. "|cffffd100/bosun test|r   preview the panel as another spec, group or instance\n"
         .. "|cffffd100Ctrl+right-click|r a callout to edit it")
-    if Settings and Settings.RegisterCanvasLayoutCategory then
+    if Settings and Settings.RegisterCanvasLayoutCategory and Settings.RegisterAddOnCategory then
         local category = Settings.RegisterCanvasLayoutCategory(panel, panel.name)
         Settings.RegisterAddOnCategory(category)
     elseif InterfaceOptions_AddCategory then
@@ -2246,15 +2767,30 @@ local function initialize()
     local db, err = Core.Schema.migrate(BosunDB)
     if not db then addon.Print(err); return end
     BosunDB = db
+    if addon.IsForever and addon.ForeverCatalog then addon.ForeverCatalog.build() end
     if addon.CapDebugLog then addon.CapDebugLog() end
-    local name, realm = UnitFullName("player")
-    local characterKey = Core.Layouts.characterKey(name or "Unknown", realm or GetRealmName() or "Unknown")
+    local name, realm
+    if addon.IsForever then
+        name = addon.FullPlayerName("player")
+        realm = addon.RealmName()
+    elseif UnitFullName then
+        name, realm = UnitFullName("player")
+    end
+    if addon.IsSecret(name) then name = nil end
+    if addon.IsSecret(realm) then realm = nil end
+    local characterKey
+    if addon.IsForever then
+        characterKey = Core.Layouts.characterKey(name or "Unknown", realm or "Unknown")
+    else
+        characterKey = Core.Layouts.characterKey(name or "Unknown", realm or (GetRealmName and GetRealmName()) or "Unknown")
+    end
     local profile = Core.Layouts.ensure(db, characterKey, function() return addon.NewID("layout") end, name or "Bosun")
+    if addon.IsForever then profile.perSpec = false end
     -- Account-wide options (layouts hold the per-window look and visibility).
     db.settings = db.settings or {}
     local options = db.settings
-    options.cooldown = math.max(1, math.min(120, tonumber(options.cooldown) or 10))
-    options.interval = math.max(0, math.min(30, tonumber(options.interval) or 1))
+    options.cooldown = math.max(1, math.min(120, tonumber(options.cooldown) or DEFAULT_COOLDOWN))
+    options.interval = math.max(0, math.min(30, tonumber(options.interval) or DEFAULT_INTERVAL))
     -- The spec role is always used when the group has assigned none; this
     -- was once an option.
     options.roleFromSpec = nil
@@ -2277,6 +2813,7 @@ local function initialize()
     window.character, window.layout = profile, layout
     window.db, window.characterKey, window.profile = db, characterKey, profile
     window.manualShown = false; window.offset = 0
+    window.wasInInstance = IsInInstance() and true or false
     local settings = positionSettings(window)
     window:SetLocked(settings.locked ~= false)
     window:SetCooldowns(addon.settings.cooldown, addon.settings.interval)
@@ -2301,22 +2838,56 @@ local function initialize()
         placeFromScreen(window)
     end
     window:Render()
+    addon.Alerts.SettingsChanged()
+    addon.Launcher.Create()
 end
 
 -- Fonts for the callout buttons: the game's own, plus any registered with
--- LibSharedMedia (ElvUI and the SharedMedia addons register theirs).
+-- LibSharedMedia (ElvUI and the SharedMedia addons register theirs). The
+-- first entry, no path, draws with the game's current STANDARD_TEXT_FONT.
 local BUILTIN_FONTS = {
-    { name = "Friz Quadrata (game default)", path = nil },
+    { path = nil },
     { name = "Arial Narrow", path = "Fonts\\ARIALN.TTF" },
     { name = "Skurri", path = "Fonts\\SKURRI.TTF" },
     { name = "Morpheus", path = "Fonts\\MORPHEUS.TTF" },
 }
+local STOCK_FONT_NAMES = { ["fonts\\frizqt__.ttf"] = "Friz Quadrata" }
+
+local function samePath(path)
+    return (tostring(path):lower():gsub("/", "\\"))
+end
+
+-- The name of the font the game currently uses as its default. UI packs such
+-- as ElvUI replace STANDARD_TEXT_FONT, so it is looked up each time: a stock
+-- game font, one of the built-in choices, a LibSharedMedia font, or else the
+-- file name.
+function addon.DefaultFontName()
+    local path = STANDARD_TEXT_FONT
+    if type(path) ~= "string" or path == "" then return "Friz Quadrata" end
+    local wanted = samePath(path)
+    if STOCK_FONT_NAMES[wanted] then return STOCK_FONT_NAMES[wanted] end
+    for _, font in ipairs(BUILTIN_FONTS) do
+        if font.path and samePath(font.path) == wanted then return font.name end
+    end
+    local media = LibStub and LibStub("LibSharedMedia-3.0", true)
+    if media then
+        for _, name in ipairs(media:List("font") or {}) do
+            local fontPath = media:Fetch("font", name, true)
+            if fontPath and samePath(fontPath) == wanted then return name end
+        end
+    end
+    return path:match("([^\\/]+)$") or path
+end
+
+function addon.DefaultFontLabel()
+    return "Game default (" .. addon.DefaultFontName() .. ")"
+end
 
 -- The display name for a stored font path (as listed in the font menus);
 -- paths are compared without regard to case. A font no longer offered (e.g.
 -- a removed media addon) shows its file name.
 function addon.FontName(path)
-    if not path then return "Friz Quadrata (game default)" end
+    if not path then return addon.DefaultFontLabel() end
     local wanted = tostring(path):lower()
     for _, font in ipairs(addon.FontChoices()) do
         if font.path and font.path:lower() == wanted then return font.name end
@@ -2327,8 +2898,12 @@ end
 function addon.FontChoices()
     local choices, seen = {}, {}
     for _, font in ipairs(BUILTIN_FONTS) do
-        choices[#choices + 1] = font
-        if font.path then seen[font.path:lower()] = true end
+        if font.path then
+            choices[#choices + 1] = font
+            seen[font.path:lower()] = true
+        else
+            choices[#choices + 1] = { name = addon.DefaultFontLabel(), path = nil }
+        end
     end
     local media = LibStub and LibStub("LibSharedMedia-3.0", true)
     if media then
@@ -2355,15 +2930,23 @@ local events = CreateFrame("Frame")
 events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("PLAYER_REGEN_ENABLED")
 events:RegisterEvent("PLAYER_REGEN_DISABLED")
-events:RegisterEvent("SPELL_DATA_LOAD_RESULT")
+addon.RegisterEventSafe(events, "SPELL_DATA_LOAD_RESULT")
 events:RegisterEvent("PLAYER_ENTERING_WORLD")
 events:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 events:RegisterEvent("GROUP_ROSTER_UPDATE")
-events:RegisterEvent("PLAYER_SPECIALIZATION_CHANGED")
-events:RegisterEvent("CHALLENGE_MODE_START")
-events:RegisterEvent("TRAIT_CONFIG_UPDATED")
-pcall(events.RegisterEvent, events, "ACTIVE_COMBAT_CONFIG_CHANGED")
+addon.RegisterEventSafe(events, "PLAYER_ROLES_ASSIGNED")
+addon.RegisterEventSafe(events, "PLAYER_SPECIALIZATION_CHANGED")
+addon.RegisterEventSafe(events, "CHALLENGE_MODE_START")
+addon.RegisterEventSafe(events, "CHALLENGE_MODE_COMPLETED")
+addon.RegisterEventSafe(events, "CHALLENGE_MODE_RESET")
+if not addon.IsForever then
+    for _, event in ipairs({ "ENCOUNTER_START", "ENCOUNTER_END", "ENCOUNTER_STATE_CHANGED" }) do addon.RegisterEventSafe(events, event) end
+end
+addon.RegisterEventSafe(events, "TRAIT_CONFIG_UPDATED")
+addon.RegisterEventSafe(events, "ACTIVE_COMBAT_CONFIG_CHANGED")
 events:SetScript("OnEvent", function(_, event, ...)
+    if event == "CHALLENGE_MODE_START" then challengeEnded = false
+    elseif event == "CHALLENGE_MODE_COMPLETED" or event == "CHALLENGE_MODE_RESET" then challengeEnded = true end
     if event == "PLAYER_LOGIN" then initialize(); return end
     local window = addon.window
     if not window then return end
@@ -2378,6 +2961,13 @@ events:SetScript("OnEvent", function(_, event, ...)
             if addon.Editor.form then addon.Editor:validate() end
         end
         return
+    end
+    -- Entering an instance closes an open collection (one opened inside
+    -- stays) and brings back a panel hidden by hand.
+    if event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
+        local inInstance = IsInInstance() and true or false
+        if inInstance and not window.wasInInstance then window:EndHandHide(); window:CloseCollection() end
+        window.wasInInstance = inInstance
     end
     if event == "PLAYER_REGEN_DISABLED" then
         -- Combat is starting; lockdown may not be active yet during this event.
@@ -2417,7 +3007,7 @@ events:SetScript("OnEvent", function(_, event, ...)
         if window.pendingShown ~= nil then
             local shown = window.pendingShown
             window.pendingShown = nil
-            window:ApplyManualShown(shown)
+            window:ApplyManualShown(shown, window.pendingToggled)
         end
         window.combatNote:Hide()
     end

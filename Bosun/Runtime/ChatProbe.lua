@@ -182,7 +182,8 @@ local function addonTargets()
     elseif IsInGroup and IsInGroup() then
         targets[#targets + 1] = { "PARTY" }
     end
-    local me = UnitName and UnitName("player")
+    local me
+    if addon.IsForever then me = addon.FullPlayerName("player") else me = UnitName and UnitName("player") end
     if me then
         targets[#targets + 1] = { "WHISPER", me }
     end
@@ -340,7 +341,7 @@ end
 local function fromPlayer(sender, guid)
     if not secret(guid) and guid and UnitGUID then
         local mine = UnitGUID("player")
-        if mine then
+        if not secret(mine) and mine then
             local ok, same = pcall(function()
                 return guid == mine
             end)
@@ -350,6 +351,12 @@ local function fromPlayer(sender, guid)
         end
     end
     if not secret(sender) and sender and UnitName then
+        if addon.IsForever then
+            local mine = addon.FullPlayerName("player")
+            local name = addon.ChatPlayerName(sender)
+            if not secret(mine) and type(mine) == "string" and name then return name == mine and "yes" or "no" end
+            return "unknown"
+        end
         local mine, realm = UnitName("player")
         if (not realm or realm == "") and UnitFullName then _, realm = UnitFullName("player") end
         if mine then
@@ -504,7 +511,7 @@ function ChatProbe.SetActive(on, armed, restored)
         settings().chatTest, settings().chatTestKey = true, ChatProbe.keyArmed
         if not restored then settings().chatTestSince = time() end
         for _, event in ipairs(activeEvents()) do
-            pcall(probe.RegisterEvent, probe, event)
+            addon.RegisterEventSafe(probe, event)
         end
         addFilters()
         if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then

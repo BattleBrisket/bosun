@@ -1,6 +1,47 @@
 local _, addon = ...
 local Filters = {}
 
+Filters.DPS_TYPES = { caster = { spellID = 133 }, melee = { spellID = 1752 } }
+local meleeSpecs = { [70] = true, [71] = true, [72] = true, [103] = true, [251] = true, [252] = true,
+  [255] = true, [259] = true, [260] = true, [261] = true, [263] = true, [269] = true, [577] = true }
+local classDpsTypes = { [1] = "melee", [2] = "melee", [4] = "melee", [6] = "melee", [10] = "melee",
+  [5] = "caster", [8] = "caster", [9] = "caster", [13] = "caster" }
+
+local function readable(value)
+  if type(addon) == "table" and type(addon.IsSecret) == "function" and addon.IsSecret(value) then return nil end
+  return value
+end
+
+local function dpsType(member, isPlayer)
+  local role = readable(member.role)
+  local specID = readable(member.specID)
+  if role ~= "TANK" and role ~= "HEALER" and role ~= "DAMAGER" then
+    role = nil
+    if not isPlayer and type(specID) == "number" and type(GetSpecializationInfoByID) == "function" then
+      local ok, _, _, _, _, specRole = pcall(GetSpecializationInfoByID, specID)
+      if ok then role = readable(specRole) end
+    end
+  end
+  if role == "TANK" or role == "HEALER" then return "other" end
+  if role ~= "DAMAGER" then return nil end
+  if type(specID) == "number" then return meleeSpecs[specID] and "melee" or "caster" end
+  local classID = readable(member.classID)
+  return type(classID) == "number" and classDpsTypes[classID] or nil
+end
+
+local function groupDpsMatches(entry, members, player)
+  if (entry.dps ~= "caster" and entry.dps ~= "melee") or (entry.state ~= "any" and entry.state ~= "only") then return false end
+  local found, unresolved = false, false
+  local function inspect(member, isPlayer)
+    local kind = type(member) == "table" and dpsType(member, isPlayer) or nil
+    if kind == entry.dps then found = true
+    elseif kind == nil or (kind ~= "other" and kind ~= entry.dps) then unresolved = true end
+  end
+  for _, member in ipairs(members or {}) do inspect(member, false) end
+  if player then inspect(player, true) end
+  return found and (entry.state == "any" or not unresolved)
+end
+
 -- This ordered table is the single source for individual and catch-all CC filters.
 Filters.CC = {
   { id = "freezingtrap", name = "Freezing Trap", classID = 3, spellID = 187650, common = true },
@@ -111,7 +152,8 @@ local function groupID(message, context, groups)
   local available = groups or (type(context) == "table" and context.groups) or {}
   local first, firstID
   for id, group in pairs(available) do
-    if type(group) == "table" and (not first or (group.order or 0) < (first.order or 0)) then
+    -- A group opened by hand never adopts a callout without a group.
+    if type(group) == "table" and not group.manual and (not first or (group.order or 0) < (first.order or 0)) then
       first = group
       firstID = group.id or id
     end
@@ -136,6 +178,12 @@ local function messageGroup(message, context, groups)
   if not id then return nil, id end
   local group = available[id]
   return group, id
+end
+
+-- A group switched off turns off all of its callouts.
+function Filters.groupOff(message, context, groups)
+  local group = messageGroup(message, context, groups)
+  return group ~= nil and group.off == true
 end
 
 local function abilityApplies(ability, member)
@@ -207,6 +255,7 @@ Filters.partyMatches = partyMatches
 
 function Filters.partyEntryMatches(entry, members, player)
   if type(entry) ~= "table" then return false end
+  if entry.dps ~= nil then return groupDpsMatches(entry, members, player) end
   if entry.dispel ~= nil and entry.state == "none" then
     if not Filters.dispelByID[entry.dispel] then return false end
     local everyone = {}
@@ -225,14 +274,57 @@ function Filters.partyEntryMatches(entry, members, player)
   return player ~= nil and Filters.entryMatches(entry, player)
 end
 
+-- What the group can do, in terms of the "When my group has" choices. Each
+-- answer comes from the filters' own matching, so the two always agree.
+--   dps: caster and melee, each "only", "any" or nil
+--   cc, dispels: by ID, "yes", "no" or "unknown"; a CC whose class is absent
+--     has no entry, and "no" means its talent is not taken
+function Filters.summary(members, player)
+  local result = { dps = {}, cc = {}, dispels = {} }
+  local function has(entry) return Filters.partyEntryMatches(entry, members, player) end
+  for kind in pairs(Filters.DPS_TYPES) do
+    result.dps[kind] = has({ dps = kind, state = "only" }) and "only" or has({ dps = kind, state = "any" }) and "any" or nil
+  end
+  local everyone = { player }
+  for _, member in ipairs(members or {}) do everyone[#everyone + 1] = member end
+  for _, cc in ipairs(Filters.CC) do
+    if has({ cc = cc.id, state = "selected" }) then
+      result.cc[cc.id] = "yes"
+    else
+      for _, member in ipairs(everyone) do
+        if member.classID == cc.classID then
+          local untaken = Filters.entryMatches({ cc = cc.id, state = "unselected" }, member)
+          if not untaken then result.cc[cc.id] = "unknown"; break end
+          result.cc[cc.id] = "no"
+        end
+      end
+    end
+  end
+  for _, dispel in ipairs(Filters.DISPELS) do
+    result.dispels[dispel.id] = has({ dispel = dispel.id, state = "any" }) and "yes"
+      or has({ dispel = dispel.id, state = "none" }) and "no" or "unknown"
+  end
+  return result
+end
+
 function Filters.matches(message, context, groups)
   if type(message) ~= "table" then return false, "invalid message" end
   context = context or {}
   if message.enabled == false then return false, "disabled" end
+  if Filters.groupOff(message, context, groups) then return false, "group off" end
   local scope = type(message.scope) == "table" and message.scope or {}
+  -- An opened collection lists all of its callouts, whatever their filters.
+  if context.collection ~= nil then
+    if scope.kind == "global" and scope.group == context.collection then return true end
+    return false, "collection"
+  end
   if scope.kind == "instance" then
     if scope.instanceID == nil or context.instanceID == nil then return false, "instance" end
-    if tostring(scope.instanceID) ~= tostring(context.instanceID) then return false, "instance" end
+    local scopeID = scope.instanceID
+    if type(addon) == "table" and addon.IsForever and addon.ForeverCatalog then
+      scopeID = addon.ForeverCatalog.resolve(scopeID) or scopeID
+    end
+    if tostring(scopeID) ~= tostring(context.instanceID) then return false, "instance" end
     -- A callout for some of a raid's bosses shows while one of them may be
     -- next. context.bosses is nil when that is unknown: then all show.
     if type(scope.bosses) == "table" and next(scope.bosses) ~= nil and type(context.bosses) == "table" then
@@ -245,6 +337,7 @@ function Filters.matches(message, context, groups)
   elseif scope.kind == "global" then
     local group = messageGroup(message, context, groups)
     if not group then return false, "group" end
+    if group.manual then return false, "manual" end
     -- In the open world, the group you are in counts as its content: a party
     -- shows dungeon groups, a raid group shows raid groups.
     local groupContent = context.contentType == "world" and context.groupContent or nil
@@ -254,6 +347,11 @@ function Filters.matches(message, context, groups)
     end
   else return false, "invalid scope" end
   local filters = type(message.filters) == "table" and message.filters or {}
+  -- One option for both; the stored name is from when it covered only keys.
+  if filters.hideInMythicPlus == true then
+    if context.mythicPlus == true then return false, "mythic+" end
+    if context.raidBoss == true then return false, "raid boss" end
+  end
   -- filters.me uses the same entries as filters.party, matched against the player.
   if not partyMatches(filters.me, { { classID = context.classID, specID = context.specID, talents = context.talents } }) then return false, "class" end
   -- Pre-entry callouts may still carry separate class/spec lists.
@@ -262,10 +360,13 @@ function Filters.matches(message, context, groups)
   if not includes(filters.roles, context.role) then return false, "role" end
   local partyEntries = type(filters.party) == "table" and filters.party or {}
   if #partyEntries > 0 then
-    local player = { classID = context.classID, specID = context.specID, talents = context.talents }
-    local matched = false
+    local player = { classID = context.classID, specID = context.specID, role = context.role, talents = context.talents }
+    local matchAll = filters.partyMatch == "all"
+    local matched = matchAll
     for _, entry in ipairs(partyEntries) do
-      if Filters.partyEntryMatches(entry, context.party, player) then matched = true; break end
+      local entryMatches = Filters.partyEntryMatches(entry, context.party, player)
+      if matchAll and not entryMatches then matched = false; break end
+      if not matchAll and entryMatches then matched = true; break end
     end
     if not matched then return false, "party" end
   end

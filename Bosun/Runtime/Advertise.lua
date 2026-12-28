@@ -101,16 +101,24 @@ end
 -- True when `sender` (a chat sender) is someone else.
 local function fromOther(sender)
     if addon.IsSecret(sender) or type(sender) ~= "string" then return false end
-    local me = UnitName and UnitName("player")
+    local me
+    if addon.IsForever then me = addon.FullPlayerName("player")
+    elseif UnitName then me = UnitName("player") end
+    if addon.IsForever then
+        local name = addon.ChatPlayerName(sender)
+        if addon.IsSecret(me) or type(me) ~= "string" or not name then return false end
+        return name ~= me
+    end
     local name = Ambiguate and Ambiguate(sender, "none") or sender
     return name ~= me and sender ~= me
 end
 
+-- Players count only if they sent at least one callout ("sent by N players").
 local function totals(r)
     local callouts, players = 0, 0
     for _, report in pairs(r.reports) do
         callouts = callouts + report.count
-        players = players + 1
+        if report.count > 0 then players = players + 1 end
     end
     return Advertise.StatsText(callouts, players), callouts
 end
@@ -223,13 +231,14 @@ local events = CreateFrame("Frame")
 Advertise.events = events
 events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("PLAYER_ENTERING_WORLD")
-events:RegisterEvent("CHALLENGE_MODE_START")
-events:RegisterEvent("CHALLENGE_MODE_COMPLETED")
-events:RegisterEvent("CHALLENGE_MODE_RESET")
+addon.RegisterEventSafe(events, "CHALLENGE_MODE_START")
+addon.RegisterEventSafe(events, "CHALLENGE_MODE_COMPLETED")
+addon.RegisterEventSafe(events, "CHALLENGE_MODE_RESET")
 events:RegisterEvent("CHAT_MSG_ADDON")
 events:RegisterEvent("GROUP_LEFT")
-for event in pairs(GROUP_CHAT) do events:RegisterEvent(event) end
+for event in pairs(GROUP_CHAT) do addon.RegisterEventSafe(events, event) end
 events:SetScript("OnEvent", function(_, event, ...)
+    if addon.IsForever then return end
     if event == "PLAYER_LOGIN" then
         if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
             pcall(C_ChatInfo.RegisterAddonMessagePrefix, Advertise.PREFIX)
