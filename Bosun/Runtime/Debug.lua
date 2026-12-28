@@ -120,6 +120,29 @@ end
 -- /bosun report: what a bug report needs, to paste into a public issue. It
 -- never holds names (character, realm, guild, layout, group) or anything the
 -- player wrote; tools/loadcheck.lua checks that.
+local ROLE_CODES = { TANK = "T", HEALER = "H", DAMAGER = "D" }
+
+-- One player as class.spec and role: 6.250T is a Blood Death Knight tanking.
+-- 0 is a class or spec Bosun does not know (yet), - is no role.
+local function playerCode(player)
+    return ("%d.%d%s"):format(tonumber(player.classID) or 0, tonumber(player.specID) or 0, ROLE_CODES[player.role] or "-")
+end
+
+-- The others, sorted so the group's order does not show; 8.64Dx3 is three alike.
+local function groupCode(members)
+    local codes, counts = {}, {}
+    for _, member in ipairs(members or {}) do
+        local code = playerCode(member)
+        if not counts[code] then codes[#codes + 1] = code end
+        counts[code] = (counts[code] or 0) + 1
+    end
+    table.sort(codes)
+    for index, code in ipairs(codes) do
+        if counts[code] > 1 then codes[index] = code .. "x" .. counts[code] end
+    end
+    return #codes > 0 and table.concat(codes, " ") or "none"
+end
+
 function addon.BugReport()
     local lines = {}
     local function show(value)
@@ -151,7 +174,7 @@ function addon.BugReport()
         return "Bosun", addon.version, addon.IsForever and "WoW Forever" or "Retail", game .. "." .. build,
             "interface", interface, "language", GetLocale()
     end)
-    add("Me", function() return "class", context.classID, "spec", context.specID, "role", context.role end)
+    add("Comp", function() return "me", playerCode(context), "others", groupCode(context.party) end)
     add("Where", function()
         local name, kind, difficultyID, difficulty, _, _, _, instanceID = GetInstanceInfo()
         return "instance", name, "ID", instanceID, "type", kind, "difficulty", difficulty, "difficulty ID", difficultyID,

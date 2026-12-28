@@ -6,7 +6,8 @@ body:
     id: report
     attributes:
       label: Report from the game
-      description: Type /bosun report where the problem happens, press Ctrl+C, and paste it here. It holds no character names, callouts or messages. If that doesn't work, tell us your Bosun version and whether you play Retail or WoW Forever.
+      description: "Run /bosun report **while the problem is happening**, then copy it and paste it here. Bosun reacts to your spec, group and zone, so a report from anywhere else can miss the cause. It leaves out character names and your messages."
+      placeholder: "Can't run it? Tell us your Bosun version, and whether you play Retail or WoW Forever."
     validations:
       required: true
   - type: textarea

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 (2026-12-28)
+
+### Improved
+- `/bosun report` now includes your group's classes, specs and roles, as short codes without names.
+
 ## 0.3.0 (2026-12-28)
 
 ### New
