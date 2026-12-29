@@ -1149,6 +1149,94 @@ local function buildScopeMenu(owner, key)
 end
 
 -- The widgets a list row needs, made once per recycled row frame.
+-- Dragging a callout or separator in the list. A line shows where it lands;
+-- a lit header takes it into that group or instance.
+function Editor:dropTarget()
+    if not self.scrollBox:IsMouseOver() then return nil end
+    local found
+    self.scrollBox:ForEachFrame(function(row)
+        if found or not row:IsMouseOver() then return end
+        if row.message then
+            local _, y = GetCursorPosition()
+            local _, middle = row:GetCenter()
+            found = { row = row, key = scopeKey(row.message), id = row.message.id,
+                after = middle ~= nil and y < middle * row:GetEffectiveScale() }
+        elseif row.headerKey and row.headerKey ~= COLLECTIONS then
+            -- Under an open header is its first place; a folded one adds at the end.
+            found = { row = row, key = row.headerKey, last = self:groupedFilter() and self:isCollapsed(row.headerKey) }
+        end
+    end)
+    return found
+end
+
+function Editor:startDrag(row)
+    if not row.message or self.mode == "export" then return end
+    local frame = self.dragFrame
+    if not frame then
+        frame = CreateFrame("Frame", nil, self.scrollBox)
+        frame:SetAllPoints()
+        -- Above the editor, or the rows would cover the line.
+        frame:SetFrameStrata("FULLSCREEN_DIALOG")
+        frame:EnableMouse(false)
+        frame.line = frame:CreateTexture(nil, "OVERLAY")
+        frame.line:SetHeight(2)
+        frame.line:SetColorTexture(0.25, 0.75, 1, 1)
+        frame.glow = frame:CreateTexture(nil, "OVERLAY")
+        frame.glow:SetColorTexture(0.25, 0.75, 1, 0.3)
+        frame.label = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        frame:SetScript("OnUpdate", function(_, elapsed) Editor:updateDrag(elapsed) end)
+        -- Closing the editor lets go without moving anything.
+        frame:SetScript("OnHide", function() Editor:endDrag(false) end)
+        self.dragFrame = frame
+    end
+    GameTooltip:Hide()
+    self.dragID = row.message.id
+    frame.label:SetText(row.message.kind == "separator" and "Separator" or trim(row.labelText:GetText() or ""))
+    frame:Show()
+    self:updateDrag(0)
+end
+
+function Editor:updateDrag(elapsed)
+    if not self.dragID then return end
+    -- Scrolling can reuse the row the drag began on, so its own OnDragStop is
+    -- not enough to notice the button coming up.
+    if not IsMouseButtonDown("LeftButton") then return self:endDrag(true) end
+    local frame, box = self.dragFrame, self.scrollBox
+    local x, y = GetCursorPosition()
+    local scale = frame:GetEffectiveScale()
+    frame.label:ClearAllPoints()
+    frame.label:SetPoint("LEFT", UIParent, "BOTTOMLEFT", x / scale + 16, y / scale)
+    -- Near the top or bottom edge the list scrolls, about 12 rows a second.
+    local top, bottom, range = box:GetTop(), box:GetBottom(), box:GetDerivedScrollRange()
+    if top and bottom and range > 0 and box:IsMouseOver() then
+        local place = y / box:GetEffectiveScale()
+        local direction = (place > top - 16 and -1) or (place < bottom + 16 and 1) or 0
+        if direction ~= 0 then
+            local percent = box:GetScrollPercentage() + direction * elapsed * 12 * 22 / range
+            box:SetScrollPercentage(math.max(0, math.min(1, percent)), true)
+        end
+    end
+    local target = self:dropTarget()
+    if target and target.id == self.dragID then target = nil end
+    frame.line:SetShown(target ~= nil and not target.last)
+    frame.glow:SetShown(target ~= nil and target.id == nil)
+    if not target then return end
+    local edge = (target.after or not target.id) and "BOTTOM" or "TOP"
+    frame.line:ClearAllPoints()
+    frame.line:SetPoint("LEFT", target.row, edge .. "LEFT", 4, 0)
+    frame.line:SetPoint("RIGHT", target.row, edge .. "RIGHT", -4, 0)
+    frame.glow:SetAllPoints(target.row)
+end
+
+function Editor:endDrag(drop)
+    local id = self.dragID
+    if not id then return end
+    local target = drop and self:dropTarget()
+    self.dragID = nil
+    self.dragFrame:Hide()
+    if target and target.id ~= id then self:place(id, target) end
+end
+
 local function buildRow(row)
     row.selectedTexture = row:CreateTexture(nil, "BACKGROUND")
     row.selectedTexture:SetAllPoints()
@@ -1225,15 +1313,22 @@ local function buildRow(row)
         if self.headerKey == COLLECTIONS or Editor.mode == "export" then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:SetText("|cff999999Shift-click: link in chat|r")
+        if self.message then GameTooltip:AddLine("Drag: move", 0.6, 0.6, 0.6) end
         GameTooltip:Show()
     end)
     row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    row:RegisterForDrag("LeftButton")
+    row:SetScript("OnDragStart", function(self) Editor:startDrag(self) end)
+    row:SetScript("OnDragStop", function() Editor:endDrag(true) end)
     -- Filter tooltip only over the icons at the right; clicks there still
     -- select the row.
     row.iconHover = CreateFrame("Button", nil, row)
     row.iconHover:SetPoint("TOPRIGHT", row.tagText, "TOPRIGHT", 2, 2)
     row.iconHover:SetPoint("BOTTOMLEFT", row.tagText, "BOTTOMLEFT", -2, -2)
     row.iconHover:SetScript("OnClick", function() row:Click() end)
+    row.iconHover:RegisterForDrag("LeftButton")
+    row.iconHover:SetScript("OnDragStart", function() Editor:startDrag(row) end)
+    row.iconHover:SetScript("OnDragStop", function() Editor:endDrag(true) end)
     row.iconHover:SetScript("OnEnter", function(self)
         local lines = row.message and Editor:filterLines(row.message) or {}
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -2383,6 +2478,45 @@ function Editor:move(delta)
                 self:store():update(message.id, { order = index + delta })
                 self:store():update(other.id, { order = index })
                 break
+            end
+        end
+        self:renderList()
+        refreshRuntimeWindow()
+    end)
+end
+
+-- Puts a callout or separator where a drag let go of it: before or after
+-- target.id, or first or last in target.key.
+function Editor:place(id, target)
+    self:guard(function()
+        local current = self:store():get(id)
+        if not current then return end
+        local list = self:scopeMessages(target.key)
+        local moved = scopeKey(current) ~= target.key
+        if moved then
+            local group = self:group(target.key:match("^group:(.+)$"))
+            local scope = (group and { kind = "global", group = group.id })
+                -- Bosses belong to the old instance, so they do not come along.
+                or (list[1] and list[1].scope.kind == "instance" and { kind = "instance", instanceID = list[1].scope.instanceID })
+            if not scope then return end
+            current = self:store():update(id, { scope = scope })
+            if not current then return end
+        end
+        local ordered, position = {}, nil
+        for _, message in ipairs(list) do
+            if message.id ~= id then
+                ordered[#ordered + 1] = message
+                if message.id == target.id then position = target.after and #ordered + 1 or #ordered end
+            end
+        end
+        if not position then position = (target.id or target.last) and #ordered + 1 or 1 end
+        table.insert(ordered, position, current)
+        self:renumber(ordered)
+        if moved then
+            if addon.ActionBar and addon.ActionBar.SyncCallout then addon.ActionBar.SyncCallout(current) end
+            -- The open form shows where the callout lives now.
+            if self.selectedID == id and (self.mode == "edit" or self.mode == "separator") then
+                self:showForm("edit", self:store():get(id))
             end
         end
         self:renderList()

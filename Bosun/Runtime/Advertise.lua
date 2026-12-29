@@ -17,7 +17,7 @@ Advertise.SIGNATURE = "using Bosun."
 
 -- The end-of-key line, with the group's totals.
 function Advertise.StatsText(callouts, players)
-    return ("This run had %d callout%s sent by %d player%s " .. Advertise.SIGNATURE .. " Find it on CurseForge."):format(
+    return ("This run had %d callout%s sent by %d player%s " .. Advertise.SIGNATURE):format(
         callouts, callouts == 1 and "" or "s", players, players == 1 and "" or "s")
 end
 

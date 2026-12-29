@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 (2026-12-29)
+
+### New
+- **Drag and drop in the callout list**: drag a callout or separator to reorder it, or drop it into another group or instance. A line shows where it will land, and dropping on a header adds it there. Moving a callout to a different instance clears its chosen bosses.
+
+### Changed
+- New installs start with a tidier set of callouts: "Need a sec", "Skull first" and "Good run" for all dungeons, and "Thanks for the invite!" for dungeons and raids, which hides during a Mythic+ key. Your existing callouts stay as they are.
+- New installs get a reminder at login that callouts appear in dungeons and raids, until they change a callout or group. Only you see it.
+- The message after a Mythic+ key is shorter.
+
 ## 0.3.2 (2026-12-28)
 
 ### Improved

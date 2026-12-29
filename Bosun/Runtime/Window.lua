@@ -3024,3 +3024,19 @@ events:SetScript("OnEvent", function(_, event, ...)
     end
     window:RequestRender()
 end)
+
+-- The starter callouts only show in dungeons and raids, so a new player may
+-- see no panel at all. Say so at each login, once the other addons' messages
+-- are out of the way, until the callouts have been changed.
+do
+    local welcome = CreateFrame("Frame")
+    welcome:RegisterEvent("PLAYER_ENTERING_WORLD")
+    welcome:SetScript("OnEvent", function(_, _, isInitialLogin)
+        if not isInitialLogin then return end
+        C_Timer.After(6, function()
+            if addon.Seed.untouched(BosunDB) then
+                addon.Print("is ready. Your callouts appear in dungeons and raids. Type /bosun to add your own.")
+            end
+        end)
+    end)
+end
