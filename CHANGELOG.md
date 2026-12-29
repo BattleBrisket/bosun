@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2 (2026-12-28)
+
+### Improved
+- Replaced a game function Blizzard has deprecated, which lists each class's specs in the editor and test mode, and removed leftover support for the old options menu.
+
 ## 0.3.1 (2026-12-28)
 
 ### Improved

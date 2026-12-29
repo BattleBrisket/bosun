@@ -245,7 +245,7 @@ end
 local function specsForClass(classID)
     local result = {}
     if addon.IsForever or not GetSpecializationInfoForClassID then return result end
-    local count = GetNumSpecializationsForClassID and GetNumSpecializationsForClassID(classID) or 0
+    local count = C_SpecializationInfo and C_SpecializationInfo.GetNumSpecializationsForClassID(classID) or 0
     for index = 1, count do
         local specID, name = GetSpecializationInfoForClassID(classID, index)
         if specID then result[#result + 1] = { id = specID, name = name } end
